@@ -1,0 +1,16 @@
+# Secrets and private keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Editor, system and log files
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+*.log
