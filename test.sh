@@ -22,6 +22,8 @@ from=$(cat "$STATE/gpu_fail_from" 2>/dev/null || echo 0)
 cnt=$(cat "$STATE/gpu_fail_cnt" 2>/dev/null || echo 0)
 if [ "$from" -gt 0 ] && [ "$n" -ge "$from" ] && [ "$n" -lt $((from + cnt)) ]; then exit 1; fi
 t=$(cat "$STATE/gpu" 2>/dev/null)
+from=$(cat "$STATE/gpu_hot_from" 2>/dev/null || echo 0)
+if [ "$from" -gt 0 ] && [ "$n" -ge "$from" ]; then t=$(cat "$STATE/gpu_hot" 2>/dev/null); fi
 [ -n "$t" ] || exit 1
 printf '{"out-data": "%s\\n"}\n' "$t"
 EOF
@@ -68,7 +70,8 @@ EOF
 
 cat > "$BIN/sleep" <<'EOF'
 #!/bin/bash
-# fake sleep: count loop passes and stop the script after $STATE/stop_after
+# fake sleep: record the interval, count loop passes and stop after stop_after
+echo "$*" >> "$STATE/sleep_arg"
 n=$(cat "$STATE/sleeps" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/sleeps"
 if [ "$n" -ge "$(cat "$STATE/stop_after" 2>/dev/null || echo 1)" ]; then kill -TERM "$PPID"; fi
 EOF
@@ -98,10 +101,10 @@ reset() {   # fresh state: cool GPU, cool sensors, 3 loop passes
 
 hot() { printf 'CPU Temp | 01h | ok | 80 degrees C\n' > "$STATE/sdr_hot"; }
 
-run() {   # run p4-fan.sh: quiet_from quiet_until [cmd_timeout] [watchdog_usec]
-  PATH="$BIN:$PATH" STATE="$STATE" VMID=100 INTERVAL=30 \
+run() {   # run p4-fan.sh: quiet_from quiet_until [cmd_timeout] [watchdog_usec] [interval]
+  PATH="$BIN:$PATH" STATE="$STATE" VMID=100 \
     QUIET_FROM="$1" QUIET_UNTIL="$2" \
-    CMD_TIMEOUT="${3:-15}" WATCHDOG_USEC="${4:-}" \
+    CMD_TIMEOUT="${3:-15}" WATCHDOG_USEC="${4:-}" INTERVAL="${5:-30}" \
     timeout 10 bash "$DIR/p4-fan.sh" >/dev/null 2>&1
 }
 
@@ -196,11 +199,38 @@ check "hung setpct: retried and set" grep -qx 'GPU 45C (day) -> fans 20%' "$STAT
 reset
 run 0 0 15 180000000
 check "watchdog: heartbeat every pass" [ "$(grep -c '^WATCHDOG=1$' "$STATE/notify")" -eq 3 ]
+check "watchdog: default interval fits" [ "$(grep -c 'too long' "$STATE/journal")" -eq 0 ]
 
 # 13. No heartbeat is sent when systemd did not ask for one.
 reset
 run 0 0
 check "watchdog: quiet outside systemd" [ ! -e "$STATE/notify" ]
+
+# 14. A large INTERVAL is shortened to fit the systemd watchdog.
+# 180 s watchdog, 15 s timeout: 180 - 4 * (15 + 5) - 5 = 95 s.
+reset
+run 0 0 15 180000000 200
+check "interval clamp: logged"       grep -qx 'INTERVAL 200s is too long for the 180s watchdog; using 95s' "$STATE/journal"
+check "interval clamp: shorter sleep" [ "$(sort -u "$STATE/sleep_arg")" = "95" ]
+check "interval clamp: heartbeats"    [ "$(grep -c '^WATCHDOG=1$' "$STATE/notify")" -eq 3 ]
+
+# 15. A watchdog that is too short for CMD_TIMEOUT is reported by log.
+reset
+run 0 0 60 180000000
+check "short watchdog: logged"       grep -qx 'watchdog 180s is too short for CMD_TIMEOUT 60s; raise WatchdogSec in p4-fan.service' "$STATE/journal"
+
+# 16. A very hot GPU hands the fans back to iDRAC auto.
+reset; printf '85' > "$STATE/gpu_hot"; echo 2 > "$STATE/gpu_hot_from"; echo 4 > "$STATE/stop_after"
+run 0 0
+check "gpu limit: fallback logged"   grep -qx 'GPU 85C >= 84C; iDRAC auto' "$STATE/journal"
+check "gpu limit: auto twice"        [ "$(grep -c '0x01 0x01' "$STATE/calls")" -eq 2 ]
+check "gpu limit: not set again"     [ "$(grep -c '0x02 0xff' "$STATE/calls")" -eq 1 ]
+
+# 17. A GPU just below GPU_MAX still uses the curve (day: 83 C -> 60%).
+reset; printf '83' > "$STATE/gpu"
+run 0 0
+check "gpu below limit: fans 60%"    grep -qx 'raw 0x30 0x30 0x02 0xff 0x3c' "$STATE/calls"
+check "gpu below limit: no fallback" [ "$(grep -c '0x01 0x01' "$STATE/calls")" -eq 1 ]
 
 if [ "$FAILED" -eq 0 ]; then
   echo "All tests passed."

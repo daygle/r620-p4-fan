@@ -14,8 +14,12 @@ QUIET_UNTIL=7
 # back to iDRAC automatic control.
 SYSTEM_MAX=75
 
-# Seconds between checks. Keep it well below the 180 s watchdog in
-# p4-fan.service.
+# GPU temperature at or above this hands the fans back to iDRAC automatic
+# control. This is above the top step of both curves (60% day, 40% night).
+GPU_MAX=84
+
+# Seconds between checks. Shortened at start-up if it would outlast the
+# watchdog in p4-fan.service (180 s by default).
 INTERVAL=30
 
 # Seconds before a hung qm or ipmitool call is killed. The call then counts

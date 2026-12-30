@@ -6,14 +6,16 @@
 #   - Hands the fans back to iDRAC automatic (set iDRAC to Maximum performance
 #     + Low Offset as the fallback) when it cannot read the GPU or the system
 #     sensors 3 times in a row, when a CPU/exhaust sensor reaches SYSTEM_MAX,
-#     or when it stops.
+#     when the GPU reaches GPU_MAX, or when it stops.
 #   - Kills a hung qm or ipmitool call after CMD_TIMEOUT seconds, so the loop
 #     cannot freeze with the fans at the last manual speed, and pings the
 #     systemd watchdog every pass (the service restarts if the loop stalls).
+#     INTERVAL is shortened at start-up if a pass could outlast the watchdog.
 VMID=${VMID:-100}               # VM the GPU is passed through to
 QUIET_FROM=${QUIET_FROM:-20}     # quiet curve from this hour ...
 QUIET_UNTIL=${QUIET_UNTIL:-7}    # ... until this hour (host local time)
 SYSTEM_MAX=${SYSTEM_MAX:-75}    # CPU/exhaust temp (C) that returns control to iDRAC
+GPU_MAX=${GPU_MAX:-84}          # GPU temp (C) that returns control to iDRAC
 INTERVAL=${INTERVAL:-30}        # seconds between checks
 CMD_TIMEOUT=${CMD_TIMEOUT:-15}  # seconds before a hung qm or ipmitool call is killed
 
@@ -84,6 +86,22 @@ quiet_curve() {   # GPU C -> fan %, quieter; top steps protect the card
   fi
 }
 
+# The watchdog is pinged once per pass. A pass takes at most INTERVAL plus
+# four calls that hang until they are killed (GPU temp, sensors, manual mode,
+# fan percent). Shorten INTERVAL if that could outlast the systemd watchdog.
+if [ -n "${WATCHDOG_USEC:-}" ]; then
+  wd=$((WATCHDOG_USEC / 1000000))
+  max=$((wd - 4 * (CMD_TIMEOUT + 5) - 5))
+  if [ "$INTERVAL" -gt "$max" ]; then
+    if [ "$max" -ge 1 ]; then
+      logger -t p4-fan "INTERVAL ${INTERVAL}s is too long for the ${wd}s watchdog; using ${max}s"
+      INTERVAL=$max
+    else
+      logger -t p4-fan "watchdog ${wd}s is too short for CMD_TIMEOUT ${CMD_TIMEOUT}s; raise WatchdogSec in p4-fan.service"
+    fi
+  fi
+fi
+
 trap 'exit 0' INT TERM
 trap 'auto' EXIT
 fails=0; last=""; mode=auto
@@ -104,9 +122,15 @@ while true; do
     fi
   else
     fails=0
+    why=""
     if [ "$s" -ge "$SYSTEM_MAX" ]; then
+      why="system sensor ${s}C >= ${SYSTEM_MAX}C"
+    elif [ "$t" -ge "$GPU_MAX" ]; then
+      why="GPU ${t}C >= ${GPU_MAX}C"
+    fi
+    if [ -n "$why" ]; then
       if [ "$mode" != auto ]; then
-        logger -t p4-fan "system sensor ${s}C >= ${SYSTEM_MAX}C; iDRAC auto"
+        logger -t p4-fan "$why; iDRAC auto"
         if auto; then mode=auto; last=""; fi
       fi
     else

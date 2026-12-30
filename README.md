@@ -40,13 +40,15 @@ The fans go back to **iDRAC automatic control** when:
 - the GPU temperature or the system temperature sensors cannot be read 3
   times in a row;
 - any IPMI temperature sensor (CPUs, exhaust) reaches `SYSTEM_MAX` (75 °C);
+- the GPU reaches `GPU_MAX` (84 °C), above the top step of both curves;
 - the service stops or crashes (`trap` + `ExecStopPost`).
 
 Each `qm` or `ipmitool` call is killed after `CMD_TIMEOUT` seconds (15), so a
 hung BMC or `qm` call counts as a failed read and the loop carries on.
 `p4-fan.sh` also pings the systemd watchdog every pass. If the loop stalls,
 `p4-fan.service` (`WatchdogSec=180`) stops the service, and `ExecStopPost`
-returns the fans to iDRAC.
+returns the fans to iDRAC. At start-up the script shortens `INTERVAL` if a
+pass could outlast the watchdog.
 
 Set iDRAC's fallback to something that is safe for the P4 on its own: on this
 server **Thermal Base Algorithm: Maximum performance** with **Fan Speed Offset:
@@ -99,7 +101,8 @@ does not remove quotes).
 | `VMID` | `100` | VM the GPU is passed through to |
 | `QUIET_FROM` / `QUIET_UNTIL` | `20` / `7` | Night curve hours, host local time (`timedatectl`) |
 | `SYSTEM_MAX` | `75` | Sensor temperature that hands control back to iDRAC |
-| `INTERVAL` | `30` | Seconds between checks; keep it well below the 180 s watchdog |
+| `GPU_MAX` | `84` | GPU temperature that hands control back to iDRAC |
+| `INTERVAL` | `30` | Seconds between checks; shortened at start-up to fit the 180 s watchdog |
 | `CMD_TIMEOUT` | `15` | Seconds before a hung `qm` or `ipmitool` call is killed |
 
 The curves are `day_curve` and `quiet_curve` in `p4-fan.sh`. Change the
@@ -114,8 +117,9 @@ below about 12-15%.
 
 Runs `p4-fan.sh` with fake `qm`, `ipmitool`, `logger`, `sleep` and
 `systemd-notify` commands. It covers normal control, failed fan commands,
-sensor read failures, hung calls, the watchdog heartbeat, the hot-sensor
-fallback and the night curve. No R620, root or IPMI needed.
+sensor read failures, hung calls, the watchdog heartbeat and `INTERVAL`
+shortening, the GPU limit, the hot-sensor fallback and the night curve. No
+R620, root or IPMI needed.
 
 ## Update
 
