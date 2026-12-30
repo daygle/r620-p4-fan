@@ -7,38 +7,49 @@
 #     + Low Offset as the fallback) when it cannot read the GPU or the system
 #     sensors 3 times in a row, when a CPU/exhaust sensor reaches SYSTEM_MAX,
 #     or when it stops.
+#   - Kills a hung qm or ipmitool call after CMD_TIMEOUT seconds, so the loop
+#     cannot freeze with the fans at the last manual speed, and pings the
+#     systemd watchdog every pass (the service restarts if the loop stalls).
 VMID=${VMID:-100}               # VM the GPU is passed through to
 QUIET_FROM=${QUIET_FROM:-20}     # quiet curve from this hour ...
 QUIET_UNTIL=${QUIET_UNTIL:-7}    # ... until this hour (host local time)
 SYSTEM_MAX=${SYSTEM_MAX:-75}    # CPU/exhaust temp (C) that returns control to iDRAC
 INTERVAL=${INTERVAL:-30}        # seconds between checks
+CMD_TIMEOUT=${CMD_TIMEOUT:-15}  # seconds before a hung qm or ipmitool call is killed
 
 auto() {   # return the fans to iDRAC automatic control; log a failure
   local err
-  if ! err=$(ipmitool raw 0x30 0x30 0x01 0x01 2>&1); then
+  if ! err=$(timeout -k 5 "$CMD_TIMEOUT" ipmitool raw 0x30 0x30 0x01 0x01 2>&1); then
     logger -t p4-fan "ipmitool failed to return fans to iDRAC auto: ${err:-no output}"
     return 1
   fi
 }
 manual() {
-  ipmitool raw 0x30 0x30 0x01 0x00 >/dev/null \
+  timeout -k 5 "$CMD_TIMEOUT" ipmitool raw 0x30 0x30 0x01 0x00 >/dev/null \
     || { logger -t p4-fan "cannot switch to manual fan control"; return 1; }
 }
 setpct() {
-  ipmitool raw 0x30 0x30 0x02 0xff "$(printf '0x%02x' "$1")" >/dev/null \
+  timeout -k 5 "$CMD_TIMEOUT" ipmitool raw 0x30 0x30 0x02 0xff "$(printf '0x%02x' "$1")" >/dev/null \
     || { logger -t p4-fan "cannot set fans to $1%"; return 1; }
+}
+
+heartbeat() {   # ping the systemd watchdog; nothing to do outside systemd
+  if [ -n "${WATCHDOG_USEC:-}" ] && command -v systemd-notify >/dev/null; then
+    systemd-notify WATCHDOG=1 2>/dev/null || true
+  fi
 }
 
 gpu_temp() {   # print the GPU temp (0-120 C), or nothing on a bad read
   local t
-  t=$(qm guest exec "$VMID" --timeout 10 -- \
+  # qm has its own 10 s guest-command limit; CMD_TIMEOUT kills a hung qm itself.
+  t=$(timeout -k 5 "$CMD_TIMEOUT" qm guest exec "$VMID" --timeout 10 -- \
     nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null \
     | jq -r '."out-data" // empty' 2>/dev/null | head -n1 | tr -dc '0-9')
   if [ -n "$t" ] && [ "$t" -le 120 ]; then echo "$t"; fi
 }
 
 system_temp() {   # hottest IPMI temperature sensor (inlet, exhaust, CPUs)
-  ipmitool sdr type temperature 2>/dev/null \
+  timeout -k 5 "$CMD_TIMEOUT" ipmitool sdr type temperature 2>/dev/null \
     | grep -oE '[0-9]+ degrees C' | grep -oE '^[0-9]+' | sort -n | tail -1
 }
 
@@ -78,6 +89,7 @@ trap 'auto' EXIT
 fails=0; last=""; mode=auto
 logger -t p4-fan "started (VM $VMID, quiet ${QUIET_FROM}:00-${QUIET_UNTIL}:00)"
 while true; do
+  heartbeat
   t=$(gpu_temp); s=$(system_temp)
   if [ -z "$t" ] || [ -z "$s" ]; then
     fails=$((fails + 1))

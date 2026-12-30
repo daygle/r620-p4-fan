@@ -42,6 +42,12 @@ The fans go back to **iDRAC automatic control** when:
 - any IPMI temperature sensor (CPUs, exhaust) reaches `SYSTEM_MAX` (75 °C);
 - the service stops or crashes (`trap` + `ExecStopPost`).
 
+Each `qm` or `ipmitool` call is killed after `CMD_TIMEOUT` seconds (15), so a
+hung BMC or `qm` call counts as a failed read and the loop carries on.
+`p4-fan.sh` also pings the systemd watchdog every pass. If the loop stalls,
+`p4-fan.service` (`WatchdogSec=180`) stops the service, and `ExecStopPost`
+returns the fans to iDRAC.
+
 Set iDRAC's fallback to something that is safe for the P4 on its own: on this
 server **Thermal Base Algorithm: Maximum performance** with **Fan Speed Offset:
 Low** held the card at about 70 °C (F2 → iDRAC Settings → Thermal). If the
@@ -93,7 +99,8 @@ does not remove quotes).
 | `VMID` | `100` | VM the GPU is passed through to |
 | `QUIET_FROM` / `QUIET_UNTIL` | `20` / `7` | Night curve hours, host local time (`timedatectl`) |
 | `SYSTEM_MAX` | `75` | Sensor temperature that hands control back to iDRAC |
-| `INTERVAL` | `30` | Seconds between checks |
+| `INTERVAL` | `30` | Seconds between checks; keep it well below the 180 s watchdog |
+| `CMD_TIMEOUT` | `15` | Seconds before a hung `qm` or `ipmitool` call is killed |
 
 The curves are `day_curve` and `quiet_curve` in `p4-fan.sh`. Change the
 percentages there and run `systemctl restart p4-fan`. Some R620s report fan warnings
@@ -105,9 +112,10 @@ below about 12-15%.
 ./test.sh
 ```
 
-Runs `p4-fan.sh` with fake `qm`, `ipmitool`, `logger` and `sleep` commands.
-It covers normal control, failed fan commands, sensor read failures, the
-hot-sensor fallback and the night curve. No R620, root or IPMI needed.
+Runs `p4-fan.sh` with fake `qm`, `ipmitool`, `logger`, `sleep` and
+`systemd-notify` commands. It covers normal control, failed fan commands,
+sensor read failures, hung calls, the watchdog heartbeat, the hot-sensor
+fallback and the night curve. No R620, root or IPMI needed.
 
 ## Update
 

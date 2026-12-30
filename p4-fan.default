@@ -14,5 +14,10 @@ QUIET_UNTIL=7
 # back to iDRAC automatic control.
 SYSTEM_MAX=75
 
-# Seconds between checks.
+# Seconds between checks. Keep it well below the 180 s watchdog in
+# p4-fan.service.
 INTERVAL=30
+
+# Seconds before a hung qm or ipmitool call is killed. The call then counts
+# as failed and the loop carries on.
+CMD_TIMEOUT=15

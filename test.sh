@@ -1,17 +1,23 @@
 #!/bin/bash
-# Tests p4-fan.sh without the R620: fake qm, ipmitool, logger and sleep
-# commands run the real script through its cases. Run: ./test.sh
+# Tests p4-fan.sh without the R620: fake qm, ipmitool, logger, sleep and
+# systemd-notify commands run the real script through its cases. Run: ./test.sh
 set -u
 DIR=$(cd "$(dirname "$0")" && pwd)
 BIN=$(mktemp -d) || exit 1
 STATE=$(mktemp -d) || exit 1
 trap 'rm -rf "$BIN" "$STATE"' EXIT
-export STATE
+REAL_SLEEP=$(command -v sleep)
+export STATE REAL_SLEEP
 
 cat > "$BIN/qm" <<'EOF'
 #!/bin/bash
-# fake qm: returns the GPU temp in $STATE/gpu, or fails
+# fake qm: returns the GPU temp in $STATE/gpu, or fails or hangs on request
 n=$(cat "$STATE/qm_calls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/qm_calls"
+h=$(cat "$STATE/hang_qm" 2>/dev/null || echo 0)
+if [ "$h" -gt 0 ]; then
+  echo $((h - 1)) > "$STATE/hang_qm"; touch "$STATE/hung_qm"
+  exec "$REAL_SLEEP" 30
+fi
 from=$(cat "$STATE/gpu_fail_from" 2>/dev/null || echo 0)
 cnt=$(cat "$STATE/gpu_fail_cnt" 2>/dev/null || echo 0)
 if [ "$from" -gt 0 ] && [ "$n" -ge "$from" ] && [ "$n" -lt $((from + cnt)) ]; then exit 1; fi
@@ -22,9 +28,25 @@ EOF
 
 cat > "$BIN/ipmitool" <<'EOF'
 #!/bin/bash
-# fake ipmitool: logs calls, reads sensors from $STATE, fails on request
+# fake ipmitool: logs calls, reads sensors from $STATE, fails or hangs on request
 echo "$*" >> "$STATE/calls"
+name=""
 if [ "$1" = "sdr" ]; then
+  name=sdr
+else
+  case "$4 $5" in
+    "0x01 0x01") name=auto ;;      # iDRAC automatic
+    "0x01 0x00") name=manual ;;    # manual control
+    "0x02 0xff") name=setpct ;;    # set fan percent
+  esac
+fi
+# hang: sleep for 30 s so the script's timeout has to kill us
+h=$(cat "$STATE/hang_$name" 2>/dev/null || echo 0)
+if [ -n "$name" ] && [ "$h" -gt 0 ]; then
+  echo $((h - 1)) > "$STATE/hang_$name"; touch "$STATE/hung_$name"
+  exec "$REAL_SLEEP" 30
+fi
+if [ "$name" = "sdr" ]; then
   n=$(cat "$STATE/sdr_calls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/sdr_calls"
   from=$(cat "$STATE/sdr_fail_from" 2>/dev/null || echo 0)
   [ "$from" -gt 0 ] && [ "$n" -ge "$from" ] && exit 1
@@ -32,12 +54,6 @@ if [ "$1" = "sdr" ]; then
   if [ "$from" -gt 0 ] && [ "$n" -ge "$from" ]; then cat "$STATE/sdr_hot"; else cat "$STATE/sdr" 2>/dev/null; fi
   exit 0
 fi
-name=""
-case "$4 $5" in
-  "0x01 0x01") name=auto ;;      # iDRAC automatic
-  "0x01 0x00") name=manual ;;    # manual control
-  "0x02 0xff") name=setpct ;;    # set fan percent
-esac
 if [ -n "$name" ] && [ -f "$STATE/fail_$name" ]; then
   n=$(cat "$STATE/fail_$name")
   if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$STATE/fail_$name"; exit 1; fi
@@ -55,6 +71,12 @@ cat > "$BIN/sleep" <<'EOF'
 # fake sleep: count loop passes and stop the script after $STATE/stop_after
 n=$(cat "$STATE/sleeps" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/sleeps"
 if [ "$n" -ge "$(cat "$STATE/stop_after" 2>/dev/null || echo 1)" ]; then kill -TERM "$PPID"; fi
+EOF
+
+cat > "$BIN/systemd-notify" <<'EOF'
+#!/bin/bash
+# fake systemd-notify: record each watchdog ping
+echo "$*" >> "$STATE/notify"
 EOF
 
 if ! command -v jq >/dev/null; then
@@ -76,8 +98,10 @@ reset() {   # fresh state: cool GPU, cool sensors, 3 loop passes
 
 hot() { printf 'CPU Temp | 01h | ok | 80 degrees C\n' > "$STATE/sdr_hot"; }
 
-run() {   # run p4-fan.sh with QUIET_FROM=$1 QUIET_UNTIL=$2 against the fakes
-  PATH="$BIN:$PATH" STATE="$STATE" VMID=100 INTERVAL=30 QUIET_FROM="$1" QUIET_UNTIL="$2" \
+run() {   # run p4-fan.sh: quiet_from quiet_until [cmd_timeout] [watchdog_usec]
+  PATH="$BIN:$PATH" STATE="$STATE" VMID=100 INTERVAL=30 \
+    QUIET_FROM="$1" QUIET_UNTIL="$2" \
+    CMD_TIMEOUT="${3:-15}" WATCHDOG_USEC="${4:-}" \
     timeout 10 bash "$DIR/p4-fan.sh" >/dev/null 2>&1
 }
 
@@ -146,6 +170,37 @@ reset; printf '70' > "$STATE/gpu"
 run 0 24
 check "night curve: 70C -> 25%"      grep -qx 'raw 0x30 0x30 0x02 0xff 0x19' "$STATE/calls"
 check "night curve: journal line"    grep -qx 'GPU 70C (quiet) -> fans 25%' "$STATE/journal"
+
+# 9. A hung qm call is killed by the timeout and counts as a failed GPU read.
+reset; echo 1 > "$STATE/hang_qm"
+run 0 0 1
+check "hung qm: hang happened"       [ -f "$STATE/hung_qm" ]
+check "hung qm: loop kept going"     grep -qx 'GPU 45C (day) -> fans 20%' "$STATE/journal"
+check "hung qm: fans set once"       [ "$(grep -c '0x02 0xff' "$STATE/calls")" -eq 1 ]
+
+# 10. A hung ipmitool sensor read is killed and the loop keeps going.
+reset; echo 1 > "$STATE/hang_sdr"
+run 0 0 1
+check "hung sdr: hang happened"      [ -f "$STATE/hung_sdr" ]
+check "hung sdr: loop kept going"    grep -qx 'GPU 45C (day) -> fans 20%' "$STATE/journal"
+check "hung sdr: all 3 reads tried"  [ "$(grep -c '^sdr type temperature' "$STATE/calls")" -eq 3 ]
+
+# 11. A hung fan percent command is killed, logged and retried next pass.
+reset; echo 1 > "$STATE/hang_setpct"
+run 0 0 1
+check "hung setpct: hang happened"   [ -f "$STATE/hung_setpct" ]
+check "hung setpct: failure logged"  grep -qx 'cannot set fans to 20%' "$STATE/journal"
+check "hung setpct: retried and set" grep -qx 'GPU 45C (day) -> fans 20%' "$STATE/journal"
+
+# 12. The watchdog heartbeat is sent on every pass inside systemd.
+reset
+run 0 0 15 180000000
+check "watchdog: heartbeat every pass" [ "$(grep -c '^WATCHDOG=1$' "$STATE/notify")" -eq 3 ]
+
+# 13. No heartbeat is sent when systemd did not ask for one.
+reset
+run 0 0
+check "watchdog: quiet outside systemd" [ ! -e "$STATE/notify" ]
 
 if [ "$FAILED" -eq 0 ]; then
   echo "All tests passed."
