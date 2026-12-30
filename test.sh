@@ -1,0 +1,155 @@
+#!/bin/bash
+# Tests p4-fan.sh without the R620: fake qm, ipmitool, logger and sleep
+# commands run the real script through its cases. Run: ./test.sh
+set -u
+DIR=$(cd "$(dirname "$0")" && pwd)
+BIN=$(mktemp -d) || exit 1
+STATE=$(mktemp -d) || exit 1
+trap 'rm -rf "$BIN" "$STATE"' EXIT
+export STATE
+
+cat > "$BIN/qm" <<'EOF'
+#!/bin/bash
+# fake qm: returns the GPU temp in $STATE/gpu, or fails
+n=$(cat "$STATE/qm_calls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/qm_calls"
+from=$(cat "$STATE/gpu_fail_from" 2>/dev/null || echo 0)
+cnt=$(cat "$STATE/gpu_fail_cnt" 2>/dev/null || echo 0)
+if [ "$from" -gt 0 ] && [ "$n" -ge "$from" ] && [ "$n" -lt $((from + cnt)) ]; then exit 1; fi
+t=$(cat "$STATE/gpu" 2>/dev/null)
+[ -n "$t" ] || exit 1
+printf '{"out-data": "%s\\n"}\n' "$t"
+EOF
+
+cat > "$BIN/ipmitool" <<'EOF'
+#!/bin/bash
+# fake ipmitool: logs calls, reads sensors from $STATE, fails on request
+echo "$*" >> "$STATE/calls"
+if [ "$1" = "sdr" ]; then
+  n=$(cat "$STATE/sdr_calls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/sdr_calls"
+  from=$(cat "$STATE/sdr_fail_from" 2>/dev/null || echo 0)
+  [ "$from" -gt 0 ] && [ "$n" -ge "$from" ] && exit 1
+  from=$(cat "$STATE/sdr_hot_from" 2>/dev/null || echo 0)
+  if [ "$from" -gt 0 ] && [ "$n" -ge "$from" ]; then cat "$STATE/sdr_hot"; else cat "$STATE/sdr" 2>/dev/null; fi
+  exit 0
+fi
+name=""
+case "$4 $5" in
+  "0x01 0x01") name=auto ;;      # iDRAC automatic
+  "0x01 0x00") name=manual ;;    # manual control
+  "0x02 0xff") name=setpct ;;    # set fan percent
+esac
+if [ -n "$name" ] && [ -f "$STATE/fail_$name" ]; then
+  n=$(cat "$STATE/fail_$name")
+  if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$STATE/fail_$name"; exit 1; fi
+fi
+exit 0
+EOF
+
+cat > "$BIN/logger" <<'EOF'
+#!/bin/bash
+shift 2; echo "$*" >> "$STATE/journal"
+EOF
+
+cat > "$BIN/sleep" <<'EOF'
+#!/bin/bash
+# fake sleep: count loop passes and stop the script after $STATE/stop_after
+n=$(cat "$STATE/sleeps" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/sleeps"
+if [ "$n" -ge "$(cat "$STATE/stop_after" 2>/dev/null || echo 1)" ]; then kill -TERM "$PPID"; fi
+EOF
+
+if ! command -v jq >/dev/null; then
+  cat > "$BIN/jq" <<'EOF'
+#!/bin/bash
+sed -n 's/.*"out-data": "\([0-9]*\)\\n".*/\1/p'
+EOF
+fi
+chmod +x "$BIN"/*
+
+FAILED=0
+
+reset() {   # fresh state: cool GPU, cool sensors, 3 loop passes
+  rm -f "$STATE"/*
+  printf '45' > "$STATE/gpu"
+  printf 'CPU Temp | 01h | ok | 45 degrees C\nExhaust Temp | 02h | ok | 38 degrees C\n' > "$STATE/sdr"
+  echo 3 > "$STATE/stop_after"
+}
+
+hot() { printf 'CPU Temp | 01h | ok | 80 degrees C\n' > "$STATE/sdr_hot"; }
+
+run() {   # run p4-fan.sh with QUIET_FROM=$1 QUIET_UNTIL=$2 against the fakes
+  PATH="$BIN:$PATH" STATE="$STATE" VMID=100 INTERVAL=30 QUIET_FROM="$1" QUIET_UNTIL="$2" \
+    timeout 10 bash "$DIR/p4-fan.sh" >/dev/null 2>&1
+}
+
+check() {   # check "name" command...
+  local name=$1; shift
+  if "$@" >/dev/null 2>&1; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name"
+    echo "--- journal ---"; cat "$STATE/journal"
+    echo "--- ipmitool calls ---"; cat "$STATE/calls"
+    FAILED=$((FAILED + 1))
+  fi
+}
+
+# 1. Normal control: cool GPU on the day curve -> manual, 20%, set once.
+reset
+run 0 0
+check "normal: manual mode on"      grep -qx 'raw 0x30 0x30 0x01 0x00' "$STATE/calls"
+check "normal: fans set to 20%"     grep -qx 'raw 0x30 0x30 0x02 0xff 0x14' "$STATE/calls"
+check "normal: fans set only once"  [ "$(grep -c '0x02 0xff' "$STATE/calls")" -eq 1 ]
+check "normal: journal line"        grep -qx 'GPU 45C (day) -> fans 20%' "$STATE/journal"
+check "normal: iDRAC auto on exit"  grep -qx 'raw 0x30 0x30 0x01 0x01' "$STATE/calls"
+
+# 2. A failed fan percent command is logged and sent again next pass.
+reset; echo 1 > "$STATE/fail_setpct"
+run 0 0
+check "failed setpct: logged"       grep -qx 'cannot set fans to 20%' "$STATE/journal"
+check "failed setpct: retried"      [ "$(grep -c '0x02 0xff' "$STATE/calls")" -eq 2 ]
+check "failed setpct: then works"   grep -qx 'GPU 45C (day) -> fans 20%' "$STATE/journal"
+
+# 3. A failed manual-mode command is logged and tried again.
+reset; echo 1 > "$STATE/fail_manual"
+run 0 0
+check "failed manual: logged"       grep -qx 'cannot switch to manual fan control' "$STATE/journal"
+check "failed manual: retried"      grep -qx 'GPU 45C (day) -> fans 20%' "$STATE/journal"
+
+# 4. A failed iDRAC auto command is logged and tried again while a sensor is hot.
+reset; hot; echo 1 > "$STATE/fail_auto"; echo 2 > "$STATE/sdr_hot_from"; echo 4 > "$STATE/stop_after"
+run 0 0
+check "failed auto: logged"         grep -qx 'ipmitool failed to return fans to iDRAC auto: no output' "$STATE/journal"
+check "failed auto: retried"        [ "$(grep -c '0x01 0x01' "$STATE/calls")" -eq 3 ]
+
+# 5. GPU read failures: iDRAC auto after 3 in a row, then control again.
+reset; echo 2 > "$STATE/gpu_fail_from"; echo 3 > "$STATE/gpu_fail_cnt"; echo 6 > "$STATE/stop_after"
+run 0 0
+check "gpu read fails: fallback logged"  grep -qx 'cannot read GPU temp from VM 100; iDRAC auto' "$STATE/journal"
+check "gpu read fails: auto twice"       [ "$(grep -c '0x01 0x01' "$STATE/calls")" -eq 2 ]
+check "gpu read fails: fans set again"   [ "$(grep -c '0x02 0xff' "$STATE/calls")" -eq 2 ]
+
+# 6. System sensor read failures count the same way.
+reset; echo 2 > "$STATE/sdr_fail_from"; echo 6 > "$STATE/stop_after"
+run 0 0
+check "sensor read fails: fallback logged"  grep -qx 'cannot read system temperature sensors; iDRAC auto' "$STATE/journal"
+check "sensor read fails: auto twice"       [ "$(grep -c '0x01 0x01' "$STATE/calls")" -eq 2 ]
+
+# 7. A hot system sensor hands the fans back to iDRAC.
+reset; hot; echo 2 > "$STATE/sdr_hot_from"; echo 4 > "$STATE/stop_after"
+run 0 0
+check "hot sensor: fallback logged"  grep -qx 'system sensor 80C >= 75C; iDRAC auto' "$STATE/journal"
+check "hot sensor: auto twice"       [ "$(grep -c '0x01 0x01' "$STATE/calls")" -eq 2 ]
+check "hot sensor: not set again"    [ "$(grep -c '0x02 0xff' "$STATE/calls")" -eq 1 ]
+
+# 8. Night curve: 70 C gives 25% (the day curve gives 30%).
+reset; printf '70' > "$STATE/gpu"
+run 0 24
+check "night curve: 70C -> 25%"      grep -qx 'raw 0x30 0x30 0x02 0xff 0x19' "$STATE/calls"
+check "night curve: journal line"    grep -qx 'GPU 70C (quiet) -> fans 25%' "$STATE/journal"
+
+if [ "$FAILED" -eq 0 ]; then
+  echo "All tests passed."
+else
+  echo "$FAILED test(s) failed." >&2
+  exit 1
+fi

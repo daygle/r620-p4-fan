@@ -99,11 +99,45 @@ The curves are `day_curve` and `quiet_curve` in `p4-fan.sh`. Change the
 percentages there and run `systemctl restart p4-fan`. Some R620s report fan warnings
 below about 12-15%.
 
-## Update / uninstall
+## Test
+
+```bash
+./test.sh
+```
+
+Runs `p4-fan.sh` with fake `qm`, `ipmitool`, `logger` and `sleep` commands.
+It covers normal control, failed fan commands, sensor read failures, the
+hot-sensor fallback and the night curve. No R620, root or IPMI needed.
+
+## Update
+
+Run as root on the Proxmox host. The installer keeps `/etc/default/p4-fan`.
 
 ```bash
 cd /opt/r620-p4-fan
-git pull && ./install.sh     # update (keeps /etc/default/p4-fan)
+git pull
+diff -u /etc/default/p4-fan p4-fan.default   # add new or changed settings by hand
+./test.sh                                    # optional: check the new scripts
+./install.sh
+journalctl -t p4-fan -n 10 --no-pager        # expect "started ..." and a fan line
+```
+
+`install.sh` restarts the service. During the restart the fans go back to iDRAC
+automatic control, then `p4-fan` takes them again. An older one-shot install
+(`/usr/local/bin/p4-fan.sh`) is converted automatically.
+
+- Run `git pull` as root: the installer gives the repo to root. If it says
+  `detected dubious ownership in repository`, the repo still belongs to another
+  user. Fix it with `chown -R root:root /opt/r620-p4-fan`, then pull again.
+- If `git pull` stops because you edited `p4-fan.sh` yourself (for example the
+  fan curves), copy your edits out, run `git checkout -- p4-fan.sh`, pull, then
+  add your edits back.
+- `./test.sh` checks the new scripts without the R620. Run it after the pull.
+
+## Uninstall
+
+```bash
+cd /opt/r620-p4-fan
 ./uninstall.sh               # remove the service; fans back to iDRAC
 ```
 
