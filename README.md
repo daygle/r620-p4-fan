@@ -37,7 +37,8 @@ down at 91 °C and shuts off at 94 °C.
 
 The fans go back to **iDRAC automatic control** when:
 
-- the GPU temperature cannot be read 3 times in a row;
+- the GPU temperature or the system temperature sensors cannot be read 3
+  times in a row;
 - any IPMI temperature sensor (CPUs, exhaust) reaches `SYSTEM_MAX` (75 °C);
 - the service stops or crashes (`trap` + `ExecStopPost`).
 
@@ -83,7 +84,9 @@ server suddenly gets loud, the script is not in control: check
 
 ## Configure
 
-Edit `/etc/default/p4-fan`, then `systemctl restart p4-fan`:
+Edit `/etc/default/p4-fan`, then `systemctl restart p4-fan`. Write plain
+values only: no quotes and no spaces around `=` (systemd reads the file and
+does not remove quotes).
 
 | Setting | Default | |
 |---|---|---|

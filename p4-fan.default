@@ -1,5 +1,7 @@
 # /etc/default/p4-fan - settings for p4-fan.service
 # After editing: systemctl restart p4-fan
+# Write plain values only: no quotes and no spaces around "=". systemd reads
+# this file and it does not remove quotes.
 
 # Proxmox VM ID the GPU is passed through to (needs the QEMU guest agent).
 VMID=100

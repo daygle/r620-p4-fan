@@ -4,22 +4,37 @@
 #   - Day: normal curve, aims for ~65-70 C.
 #   - Night: quieter curve, lets the card run ~70-75 C, ramps hard past 78 C.
 #   - Hands the fans back to iDRAC automatic (set iDRAC to Maximum performance
-#     + Low Offset as the fallback) when it cannot read the GPU 3 times in a
-#     row, when a CPU/exhaust sensor reaches SYSTEM_MAX, or when it stops.
-VMID=${VMID:-100}                 # VM the GPU is passed through to
+#     + Low Offset as the fallback) when it cannot read the GPU or the system
+#     sensors 3 times in a row, when a CPU/exhaust sensor reaches SYSTEM_MAX,
+#     or when it stops.
+VMID=${VMID:-100}               # VM the GPU is passed through to
 QUIET_FROM=${QUIET_FROM:-20}     # quiet curve from this hour ...
 QUIET_UNTIL=${QUIET_UNTIL:-7}    # ... until this hour (host local time)
 SYSTEM_MAX=${SYSTEM_MAX:-75}    # CPU/exhaust temp (C) that returns control to iDRAC
 INTERVAL=${INTERVAL:-30}        # seconds between checks
 
-auto()   { ipmitool raw 0x30 0x30 0x01 0x01 >/dev/null 2>&1; }
-manual() { ipmitool raw 0x30 0x30 0x01 0x00 >/dev/null; }
-setpct() { ipmitool raw 0x30 0x30 0x02 0xff "$(printf '0x%02x' "$1")" >/dev/null; }
+auto() {   # return the fans to iDRAC automatic control; log a failure
+  local err
+  if ! err=$(ipmitool raw 0x30 0x30 0x01 0x01 2>&1); then
+    logger -t p4-fan "ipmitool failed to return fans to iDRAC auto: ${err:-no output}"
+    return 1
+  fi
+}
+manual() {
+  ipmitool raw 0x30 0x30 0x01 0x00 >/dev/null \
+    || { logger -t p4-fan "cannot switch to manual fan control"; return 1; }
+}
+setpct() {
+  ipmitool raw 0x30 0x30 0x02 0xff "$(printf '0x%02x' "$1")" >/dev/null \
+    || { logger -t p4-fan "cannot set fans to $1%"; return 1; }
+}
 
-gpu_temp() {
-  qm guest exec "$VMID" --timeout 10 -- \
+gpu_temp() {   # print the GPU temp (0-120 C), or nothing on a bad read
+  local t
+  t=$(qm guest exec "$VMID" --timeout 10 -- \
     nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null \
-    | jq -r '."out-data" // empty' 2>/dev/null | tr -dc '0-9'
+    | jq -r '."out-data" // empty' 2>/dev/null | head -n1 | tr -dc '0-9')
+  if [ -n "$t" ] && [ "$t" -le 120 ]; then echo "$t"; fi
 }
 
 system_temp() {   # hottest IPMI temperature sensor (inlet, exhaust, CPUs)
@@ -58,30 +73,39 @@ quiet_curve() {   # GPU C -> fan %, quieter; top steps protect the card
   fi
 }
 
-trap 'auto; exit' EXIT INT TERM
+trap 'exit 0' INT TERM
+trap 'auto' EXIT
 fails=0; last=""; mode=auto
 logger -t p4-fan "started (VM $VMID, quiet ${QUIET_FROM}:00-${QUIET_UNTIL}:00)"
 while true; do
   t=$(gpu_temp); s=$(system_temp)
-  if [ -z "$t" ]; then
+  if [ -z "$t" ] || [ -z "$s" ]; then
     fails=$((fails + 1))
     if [ "$fails" -ge 3 ] && [ "$mode" != auto ]; then
-      logger -t p4-fan "cannot read GPU temp from VM $VMID; iDRAC auto"
-      auto; mode=auto; last=""
-    fi
-  elif [ -n "$s" ] && [ "$s" -ge "$SYSTEM_MAX" ]; then
-    fails=0
-    if [ "$mode" != auto ]; then
-      logger -t p4-fan "system sensor ${s}C >= ${SYSTEM_MAX}C; iDRAC auto"
-      auto; mode=auto; last=""
+      if [ -z "$t" ]; then
+        logger -t p4-fan "cannot read GPU temp from VM $VMID; iDRAC auto"
+      else
+        logger -t p4-fan "cannot read system temperature sensors; iDRAC auto"
+      fi
+      if auto; then mode=auto; last=""; fi
+      fails=0
     fi
   else
     fails=0
-    if is_quiet; then pct=$(quiet_curve "$t"); curve=quiet; else pct=$(day_curve "$t"); curve=day; fi
-    if [ "$mode" != manual ]; then manual; mode=manual; last=""; fi
-    if [ "$pct" != "$last" ]; then
-      setpct "$pct"; last=$pct
-      logger -t p4-fan "GPU ${t}C (${curve}) -> fans ${pct}%"
+    if [ "$s" -ge "$SYSTEM_MAX" ]; then
+      if [ "$mode" != auto ]; then
+        logger -t p4-fan "system sensor ${s}C >= ${SYSTEM_MAX}C; iDRAC auto"
+        if auto; then mode=auto; last=""; fi
+      fi
+    else
+      if [ "$mode" != manual ] && manual; then mode=manual; last=""; fi
+      if [ "$mode" = manual ]; then
+        if is_quiet; then pct=$(quiet_curve "$t"); curve=quiet; else pct=$(day_curve "$t"); curve=day; fi
+        if [ "$pct" != "$last" ] && setpct "$pct"; then
+          last=$pct
+          logger -t p4-fan "GPU ${t}C (${curve}) -> fans ${pct}%"
+        fi
+      fi
     fi
   fi
   sleep "$INTERVAL"

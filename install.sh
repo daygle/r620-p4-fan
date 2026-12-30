@@ -13,15 +13,25 @@ fail() { printf '\n!! %s\n' "$*" >&2; exit 1; }
 command -v qm >/dev/null || fail "qm not found: this is not the Proxmox host"
 [ "$(pwd -P)" = "$INSTALL_DIR" ] || fail "clone this repo to $INSTALL_DIR and run $INSTALL_DIR/install.sh"
 
+# The service runs p4-fan.sh from here as root, and this script sources the
+# settings file as root. No other user may be able to change them.
+chown -R root:root "$INSTALL_DIR"
+chmod -R go-w "$INSTALL_DIR"
+
 if [ ! -f /etc/default/p4-fan ]; then
   install -m 644 p4-fan.default /etc/default/p4-fan
   say "Created /etc/default/p4-fan (edit VMID there if it is not 100)"
 fi
+[ "$(stat -c '%u' /etc/default/p4-fan)" -eq 0 ] \
+  || fail "/etc/default/p4-fan must be owned by root"
+[ $(( 8#$(stat -c '%a' /etc/default/p4-fan) & 8#022 )) -eq 0 ] \
+  || fail "/etc/default/p4-fan must not be writable by group or others (run: chmod 644 /etc/default/p4-fan)"
 # shellcheck disable=SC1091
 . /etc/default/p4-fan
 VMID=${VMID:-100}
 
 say "Installing ipmitool and jq"
+apt-get update >/dev/null
 apt-get install -y ipmitool jq >/dev/null
 
 say "Loading IPMI modules"
@@ -31,14 +41,15 @@ ipmitool sdr type temperature >/dev/null 2>&1 || fail "ipmitool cannot read sens
 ipmitool sdr type temperature | grep -i 'degrees' || true
 
 say "Checking the guest agent option on VM $VMID"
-if ! qm config "$VMID" | grep -qE '^agent: (1|.*enabled=1)'; then
+cfg=$(qm config "$VMID" 2>/dev/null) || fail "VM $VMID not found (check VMID in /etc/default/p4-fan)"
+if ! printf '%s\n' "$cfg" | grep -qE '^agent: (1|.*enabled=1)'; then
   qm set "$VMID" --agent enabled=1 >/dev/null
   fail "agent was just enabled: shut VM $VMID down fully, start it again, then re-run this script"
 fi
 
 say "Reading the GPU temperature from VM $VMID"
 t=$(qm guest exec "$VMID" --timeout 10 -- nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null \
-    | jq -r '."out-data" // empty' | tr -dc '0-9' || true)
+    | jq -r '."out-data" // empty' | head -n1 | tr -dc '0-9' || true)
 [ -n "$t" ] || fail "could not read the GPU temp. In VM $VMID run: apt install qemu-guest-agent && systemctl enable --now qemu-guest-agent"
 echo "GPU is ${t}C"
 
