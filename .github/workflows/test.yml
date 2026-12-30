@@ -1,0 +1,24 @@
+name: Test
+
+# Runs ./test.sh on every push and pull request, so changes to the fan
+# control scripts are checked without the R620.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Run test.sh
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+
+      - name: Run the tests
+        run: ./test.sh
