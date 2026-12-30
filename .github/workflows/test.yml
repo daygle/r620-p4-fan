@@ -1,7 +1,7 @@
 name: Test
 
-# Runs ./test.sh on every push and pull request, so changes to the fan
-# control scripts are checked without the R620.
+# Runs ShellCheck and ./test.sh on every push and pull request, so changes to
+# the fan control scripts are checked without the R620.
 
 on:
   push:
@@ -12,13 +12,16 @@ permissions:
 
 jobs:
   test:
-    name: Run test.sh
+    name: Lint and test
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:
       - name: Check out the repo
         uses: actions/checkout@v4
+
+      - name: Lint the scripts with shellcheck
+        run: shellcheck p4-fan.sh install.sh uninstall.sh test.sh
 
       - name: Run the tests
         run: ./test.sh
