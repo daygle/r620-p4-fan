@@ -1,8 +1,9 @@
 #!/bin/bash
 # GPU-temperature-driven fan control for a Dell R620 (Proxmox host) with a
 # passively cooled Tesla P4 passed through to a VM. Settings: /etc/default/p4-fan
-#   - Day: normal curve, aims for ~65-70 C.
-#   - Night: quieter curve, lets the card run ~70-75 C, ramps hard past 78 C.
+#   - Day: normal curve (DAY_CURVE), aims for ~65-70 C.
+#   - Night: quieter curve (QUIET_CURVE), lets the card run ~70-75 C, ramps
+#     hard past 78 C.
 #   - Hands the fans back to iDRAC automatic (set iDRAC to Maximum performance
 #     + Low Offset as the fallback) when it cannot read the GPU or the system
 #     sensors 3 times in a row, when a CPU/exhaust sensor reaches SYSTEM_MAX,
@@ -18,6 +19,11 @@ SYSTEM_MAX=${SYSTEM_MAX:-75}    # CPU/exhaust temp (C) that returns control to i
 GPU_MAX=${GPU_MAX:-84}          # GPU temp (C) that returns control to iDRAC
 INTERVAL=${INTERVAL:-30}        # seconds between checks
 CMD_TIMEOUT=${CMD_TIMEOUT:-15}  # seconds before a hung qm or ipmitool call is killed
+# Fan curves: TEMP:PERCENT steps, comma separated, highest temperature first.
+# The first step the GPU temperature reaches sets the fans; below the last
+# step, its percent is used.
+DAY_CURVE=${DAY_CURVE:-"80:60,76:50,72:40,68:30,62:25,0:20"}
+QUIET_CURVE=${QUIET_CURVE:-"82:40,78:35,74:30,68:25,62:20,0:15"}
 
 auto() {   # return the fans to iDRAC automatic control; log a failure
   local err
@@ -64,27 +70,30 @@ is_quiet() {
   fi
 }
 
-day_curve() {     # GPU C -> fan %
-  local t=$1
-  if   [ "$t" -ge 80 ]; then echo 60
-  elif [ "$t" -ge 76 ]; then echo 50
-  elif [ "$t" -ge 72 ]; then echo 40
-  elif [ "$t" -ge 68 ]; then echo 30
-  elif [ "$t" -ge 62 ]; then echo 25
-  else                       echo 20
-  fi
+valid_curve() {   # true when the "TEMP:PCT,..." steps have digits and PCT 0-100
+  local pair
+  [ -n "$1" ] || return 1
+  for pair in ${1//,/ }; do
+    [[ $pair =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    [ "${pair#*:}" -le 100 ] || return 1
+  done
 }
 
-quiet_curve() {   # GPU C -> fan %, quieter; top steps protect the card
-  local t=$1
-  if   [ "$t" -ge 82 ]; then echo 40
-  elif [ "$t" -ge 78 ]; then echo 35
-  elif [ "$t" -ge 74 ]; then echo 30
-  elif [ "$t" -ge 68 ]; then echo 25
-  elif [ "$t" -ge 62 ]; then echo 20
-  else                       echo 15
-  fi
+fan_curve() {   # fan_curve "TEMP:PCT,..." GPU_C -> fan %
+  local steps=$1 t=$2 pair pct
+  steps=${steps//,/ }
+  pct=${steps##* }          # last step's percent, used when no step matches
+  pct=${pct#*:}
+  for pair in $steps; do
+    if [ "$t" -ge "${pair%%:*}" ]; then pct=${pair#*:}; break; fi
+  done
+  echo "$pct"
 }
+
+if ! valid_curve "$DAY_CURVE" || ! valid_curve "$QUIET_CURVE"; then
+  logger -t p4-fan "bad DAY_CURVE or QUIET_CURVE in /etc/default/p4-fan; want TEMP:PCT steps like 80:60,68:30,0:20"
+  exit 1
+fi
 
 # The watchdog is pinged once per pass. A pass takes at most INTERVAL plus
 # four calls that hang until they are killed (GPU temp, sensors, manual mode,
@@ -136,10 +145,11 @@ while true; do
     else
       if [ "$mode" != manual ] && manual; then mode=manual; last=""; fi
       if [ "$mode" = manual ]; then
-        if is_quiet; then pct=$(quiet_curve "$t"); curve=quiet; else pct=$(day_curve "$t"); curve=day; fi
+        if is_quiet; then steps=$QUIET_CURVE; which=quiet; else steps=$DAY_CURVE; which=day; fi
+        pct=$(fan_curve "$steps" "$t")
         if [ "$pct" != "$last" ] && setpct "$pct"; then
           last=$pct
-          logger -t p4-fan "GPU ${t}C (${curve}) -> fans ${pct}%"
+          logger -t p4-fan "GPU ${t}C (${which}) -> fans ${pct}%"
         fi
       fi
     fi

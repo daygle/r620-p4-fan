@@ -105,6 +105,7 @@ run() {   # run p4-fan.sh: quiet_from quiet_until [cmd_timeout] [watchdog_usec] 
   PATH="$BIN:$PATH" STATE="$STATE" VMID=100 \
     QUIET_FROM="$1" QUIET_UNTIL="$2" \
     CMD_TIMEOUT="${3:-15}" WATCHDOG_USEC="${4:-}" INTERVAL="${5:-30}" \
+    DAY_CURVE="${DAY_CURVE:-}" QUIET_CURVE="${QUIET_CURVE:-}" \
     timeout 10 bash "$DIR/p4-fan.sh" >/dev/null 2>&1
 }
 
@@ -231,6 +232,24 @@ reset; printf '83' > "$STATE/gpu"
 run 0 0
 check "gpu below limit: fans 60%"    grep -qx 'raw 0x30 0x30 0x02 0xff 0x3c' "$STATE/calls"
 check "gpu below limit: no fallback" [ "$(grep -c '0x01 0x01' "$STATE/calls")" -eq 1 ]
+
+# 18. Curves come from the settings: a custom day curve is used.
+reset; printf '65' > "$STATE/gpu"
+DAY_CURVE='90:70,60:35,0:22' run 0 0
+check "custom day curve: 65C -> 35%"      grep -qx 'raw 0x30 0x30 0x02 0xff 0x23' "$STATE/calls"
+check "custom day curve: journal line"    grep -qx 'GPU 65C (day) -> fans 35%' "$STATE/journal"
+
+# 19. A custom quiet curve with no matching step uses the last step's percent.
+reset; printf '70' > "$STATE/gpu"
+QUIET_CURVE='90:50,80:30' run 0 24
+check "custom quiet curve: last step"     grep -qx 'raw 0x30 0x30 0x02 0xff 0x1e' "$STATE/calls"
+check "custom quiet curve: journal line"  grep -qx 'GPU 70C (quiet) -> fans 30%' "$STATE/journal"
+
+# 20. A malformed curve is logged and the fans are not touched.
+reset
+DAY_CURVE='80:60,0:120' run 0 0
+check "bad curve: logged"          grep -qx 'bad DAY_CURVE or QUIET_CURVE in /etc/default/p4-fan; want TEMP:PCT steps like 80:60,68:30,0:20' "$STATE/journal"
+check "bad curve: no fan calls"    [ ! -s "$STATE/calls" ]
 
 if [ "$FAILED" -eq 0 ]; then
   echo "All tests passed."

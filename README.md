@@ -18,6 +18,8 @@ night.
   visible inside the VM).
 - Logs each fan change to the journal (`journalctl -t p4-fan`).
 
+Default curves (`DAY_CURVE` / `QUIET_CURVE` in `/etc/default/p4-fan`):
+
 | GPU °C | Day fans | Night fans |
 |---|---|---|
 | < 62 | 20% | 15% |
@@ -93,21 +95,27 @@ server suddenly gets loud, the script is not in control: check
 ## Configure
 
 Edit `/etc/default/p4-fan`, then `systemctl restart p4-fan`. Write plain
-values only: no quotes and no spaces around `=` (systemd reads the file and
-does not remove quotes).
+values only: no quotes and no spaces (systemd reads the file and does not
+remove quotes).
 
 | Setting | Default | |
 |---|---|---|
 | `VMID` | `100` | VM the GPU is passed through to |
 | `QUIET_FROM` / `QUIET_UNTIL` | `20` / `7` | Night curve hours, host local time (`timedatectl`) |
+| `DAY_CURVE` | `80:60,76:50,72:40,68:30,62:25,0:20` | Day fan curve: `TEMP:PCT` steps, highest first |
+| `QUIET_CURVE` | `82:40,78:35,74:30,68:25,62:20,0:15` | Night fan curve: `TEMP:PCT` steps, highest first |
 | `SYSTEM_MAX` | `75` | Sensor temperature that hands control back to iDRAC |
 | `GPU_MAX` | `84` | GPU temperature that hands control back to iDRAC |
 | `INTERVAL` | `30` | Seconds between checks; shortened at start-up to fit the 180 s watchdog |
 | `CMD_TIMEOUT` | `15` | Seconds before a hung `qm` or `ipmitool` call is killed |
 
-The curves are `day_curve` and `quiet_curve` in `p4-fan.sh`. Change the
-percentages there and run `systemctl restart p4-fan`. Some R620s report fan warnings
-below about 12-15%.
+`DAY_CURVE` and `QUIET_CURVE` are comma-separated `TEMP:PERCENT` steps, highest
+temperature first. The first step the GPU temperature reaches sets the fans;
+if it is below every step, the percent of the last step is used. An install
+whose `/etc/default/p4-fan` has no curve lines uses the same defaults built
+into `p4-fan.sh`. If a curve is malformed, the script logs an error and exits,
+so the fans stay with iDRAC. Some R620s report fan warnings below about
+12-15%.
 
 ## Test
 
@@ -118,8 +126,8 @@ below about 12-15%.
 Runs `p4-fan.sh` with fake `qm`, `ipmitool`, `logger`, `sleep` and
 `systemd-notify` commands. It covers normal control, failed fan commands,
 sensor read failures, hung calls, the watchdog heartbeat and `INTERVAL`
-shortening, the GPU limit, the hot-sensor fallback and the night curve. No
-R620, root or IPMI needed.
+shortening, the GPU limit, the hot-sensor fallback, the night curve and
+custom or malformed curves from the settings. No R620, root or IPMI needed.
 
 ## Update
 
@@ -141,9 +149,9 @@ automatic control, then `p4-fan` takes them again. An older one-shot install
 - Run `git pull` as root: the installer gives the repo to root. If it says
   `detected dubious ownership in repository`, the repo still belongs to another
   user. Fix it with `chown -R root:root /opt/r620-p4-fan`, then pull again.
-- If `git pull` stops because you edited `p4-fan.sh` yourself (for example the
-  fan curves), copy your edits out, run `git checkout -- p4-fan.sh`, pull, then
-  add your edits back.
+- If `git pull` stops because you edited a repo file yourself, copy your edits
+  out, run `git checkout -- <file>`, pull, then add your edits back. Fan curves
+  live in `/etc/default/p4-fan`, so tuning them does not touch the repo.
 - `./test.sh` checks the new scripts without the R620. Run it after the pull.
 
 ## Uninstall
