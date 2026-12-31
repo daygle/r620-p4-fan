@@ -12,6 +12,8 @@
 #     fan percent, and 1 when p4-fan controls the fans or 0 when iDRAC does.
 #   - After a fan change, reads the fan RPMs and logs a warning if a fan still
 #     reads 0 RPM.
+#   - With --once, prints the readings, the active curve and the fan percent
+#     it would choose, and exits without touching the fans.
 #   - Hands the fans back to iDRAC automatic (set iDRAC to Maximum performance
 #     + Low Offset as the fallback) when it cannot read the GPU or the system
 #     sensors 3 times in a row, when a CPU/exhaust sensor reaches SYSTEM_MAX,
@@ -20,6 +22,32 @@
 #     cannot freeze with the fans at the last manual speed, and pings the
 #     systemd watchdog every pass (the service restarts if the loop stalls).
 #     INTERVAL is shortened at start-up if a pass could outlast the watchdog.
+# --once is a dry run: print what the script would do and touch no fan.
+once=""
+case "${1:-}" in
+  "") ;;
+  --once) once=1 ;;
+  *) echo "usage: $0 [--once]" >&2; exit 2 ;;
+esac
+
+load_env() {   # read KEY=VALUE lines like systemd's EnvironmentFile, value verbatim
+  local file=$1 line key val
+  [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in ''|'#'*|';'*) continue ;; esac
+    key=${line%%=*}; val=${line#*=}
+    [ "$key" != "$line" ] || continue
+    case $key in
+      VMID|QUIET_FROM|QUIET_UNTIL|DAY_CURVE|QUIET_CURVE|HYSTERESIS|DROP_DELAY|SYSTEM_MAX|GPU_MAX|INTERVAL|CMD_TIMEOUT|STATUS_FILE)
+        printf -v "$key" '%s' "$val" ;;
+    esac
+  done < "$file"
+}
+
+# The service gets its settings from systemd; a dry run reads the same file.
+SETTINGS_FILE=${SETTINGS_FILE:-/etc/default/p4-fan}
+if [ -n "$once" ]; then load_env "$SETTINGS_FILE"; fi
+
 VMID=${VMID:-100}               # VM the GPU is passed through to
 QUIET_FROM=${QUIET_FROM:-20}     # quiet curve from this hour ...
 QUIET_UNTIL=${QUIET_UNTIL:-7}    # ... until this hour (host local time)
@@ -145,7 +173,9 @@ check_number() {   # name value min max: log one error and exit on a bad setting
     ''|*[!0-9]*) ;;
     *) [ "$v" -ge "$lo" ] && [ "$v" -le "$hi" ] && return 0 ;;
   esac
-  logger -t p4-fan "bad $name '$v' in /etc/default/p4-fan; want a number from $lo to $hi"
+  local msg="bad $name '$v' in /etc/default/p4-fan; want a number from $lo to $hi"
+  logger -t p4-fan "$msg"
+  if [ -n "$once" ]; then echo "p4-fan: $msg" >&2; fi
   exit 1
 }
 
@@ -162,7 +192,9 @@ check_number SYSTEM_MAX  "$SYSTEM_MAX"  30  120
 check_number GPU_MAX     "$GPU_MAX"     30  120
 
 if ! valid_curve "$DAY_CURVE" || ! valid_curve "$QUIET_CURVE"; then
-  logger -t p4-fan "bad DAY_CURVE or QUIET_CURVE in /etc/default/p4-fan; want TEMP:PCT steps like 80:60,68:30,0:20"
+  msg="bad DAY_CURVE or QUIET_CURVE in /etc/default/p4-fan; want TEMP:PCT steps like 80:60,68:30,0:20"
+  logger -t p4-fan "$msg"
+  if [ -n "$once" ]; then echo "p4-fan: $msg" >&2; fi
   exit 1
 fi
 
@@ -180,6 +212,25 @@ if [ -n "${WATCHDOG_USEC:-}" ]; then
       logger -t p4-fan "watchdog ${wd}s is too short for CMD_TIMEOUT ${CMD_TIMEOUT}s; raise WatchdogSec in p4-fan.service"
     fi
   fi
+fi
+
+if [ -n "$once" ]; then   # dry run: print the choice, touch no fan
+  t=$(gpu_temp); s=$(system_temp)
+  g="unknown"; [ -n "$t" ] && g="${t}C"
+  y="unknown"; [ -n "$s" ] && y="${s}C"
+  if [ -z "$t" ]; then
+    echo "GPU unknown, system $y, no fan percent (cannot read GPU temp)"
+  elif [ -z "$s" ]; then
+    echo "GPU $g, system unknown, no fan percent (cannot read system sensors)"
+  elif [ "$s" -ge "$SYSTEM_MAX" ]; then
+    echo "GPU $g, system $y, iDRAC auto (system sensor ${s}C >= ${SYSTEM_MAX}C)"
+  elif [ "$t" -ge "$GPU_MAX" ]; then
+    echo "GPU $g, system $y, iDRAC auto (GPU ${t}C >= ${GPU_MAX}C)"
+  else
+    if is_quiet; then steps=$QUIET_CURVE; which=quiet; else steps=$DAY_CURVE; which=day; fi
+    echo "GPU $g, system $y, ${which} curve, fans $(fan_curve "$steps" "$t")%"
+  fi
+  exit 0
 fi
 
 on_exit() {   # hand the fans to iDRAC and show that in the status file

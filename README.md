@@ -133,6 +133,21 @@ value that is not a number in range (for example a quoted value, which systemd
 passes through unchanged) logs one error, the script exits, and the fans stay
 with iDRAC.
 
+## Dry run
+
+```bash
+/opt/r620-p4-fan/p4-fan.sh --once
+# GPU 70C, system 45C, day curve, fans 30%
+```
+
+Run as root on the Proxmox host. It reads the temperatures once, prints the
+day or night curve and the fan percent it would choose, and exits. It reads
+`/etc/default/p4-fan` itself (set `SETTINGS_FILE` to use another file). It
+sends no fan command, writes no status file and logs nothing to the journal.
+It prints `iDRAC auto (...)` when the GPU or a system sensor is at its limit,
+and `no fan percent (...)` when a reading fails. A bad setting goes to stderr
+and exits 1.
+
 ## Status file
 
 `p4-fan.sh` writes `STATUS_FILE` at start-up, on every pass and on exit, in
@@ -167,8 +182,8 @@ Runs `p4-fan.sh` with fake `qm`, `ipmitool`, `logger`, `sleep` and
 sensor read failures, hung calls, the watchdog heartbeat and `INTERVAL`
 shortening, the GPU limit, the hot-sensor fallback, the night curve, custom or
 malformed curves from the settings, the start-up setting checks, the
-hysteresis and delay before stepping down, the status file and the fan RPM
-warning. No R620, root or IPMI needed.
+hysteresis and delay before stepping down, the status file, the fan RPM
+warning and the `--once` dry run. No R620, root or IPMI needed.
 
 ## Update
 

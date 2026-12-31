@@ -136,6 +136,19 @@ run() {   # run p4-fan.sh: quiet_from quiet_until [cmd_timeout] [watchdog_usec] 
     timeout 10 bash "$DIR/p4-fan.sh" >/dev/null 2>&1
 }
 
+run_once() {   # run p4-fan.sh --once with settings from the environment
+  local status=${STATUS_FILE:-$STATE/status}
+  PATH="$BIN:$PATH" VMID="${VMID:-100}" \
+    QUIET_FROM="${QUIET_FROM:-20}" QUIET_UNTIL="${QUIET_UNTIL:-7}" \
+    CMD_TIMEOUT=15 WATCHDOG_USEC="" INTERVAL=30 \
+    HYSTERESIS="${HYSTERESIS:-}" DROP_DELAY="${DROP_DELAY:-}" \
+    SYSTEM_MAX="${SYSTEM_MAX:-}" GPU_MAX="${GPU_MAX:-}" \
+    DAY_CURVE="${DAY_CURVE:-}" QUIET_CURVE="${QUIET_CURVE:-}" \
+    STATUS_FILE="$status" SETTINGS_FILE="${SETTINGS_FILE:-$STATE/settings}" \
+    timeout 10 bash "$DIR/p4-fan.sh" --once > "$STATE/out" 2> "$STATE/err"
+  echo $? > "$STATE/rc"
+}
+
 check() {   # check "name" command...
   local name=$1; shift
   if "$@" >/dev/null 2>&1; then
@@ -378,6 +391,46 @@ run 0 0
 check "fans: 0 RPM warning"         grep -qx 'warning: fans still at 0 RPM after setting 20%: Fan3A RPM, Fan4A RPM' "$STATE/journal"
 check "fans: warning once"          [ "$(grep -c '^warning: fans still at 0 RPM' "$STATE/journal")" -eq 1 ]
 check "fans: change still logged"   grep -qx 'GPU 45C (day) -> fans 20%' "$STATE/journal"
+
+# 31. --once prints the day curve choice and sends no fan command.
+reset; printf '70' > "$STATE/gpu"
+run_once
+check "once day: output"        grep -qx 'GPU 70C, system 45C, day curve, fans 30%' "$STATE/out"
+check "once day: no raw calls"  [ "$(grep -c '^raw ' "$STATE/calls")" -eq 0 ]
+check "once day: no fan read"   [ "$(grep -c '^sdr type fan' "$STATE/calls")" -eq 0 ]
+check "once day: no status"     [ ! -e "$STATE/status" ]
+check "once day: no journal"    [ ! -e "$STATE/journal" ]
+
+# 32. --once shows the night curve during quiet hours (fake hour is 12).
+reset; printf '70' > "$STATE/gpu"
+QUIET_FROM=0 QUIET_UNTIL=23 run_once
+check "once quiet: output"      grep -qx 'GPU 70C, system 45C, quiet curve, fans 25%' "$STATE/out"
+
+# 33. --once shows the iDRAC fallbacks and missing readings.
+reset; printf '85' > "$STATE/gpu"
+run_once
+check "once gpu limit"          grep -qx 'GPU 85C, system 45C, iDRAC auto (GPU 85C >= 84C)' "$STATE/out"
+reset; hot; echo 1 > "$STATE/sdr_hot_from"
+run_once
+check "once hot sensor"         grep -qx 'GPU 45C, system 80C, iDRAC auto (system sensor 80C >= 75C)' "$STATE/out"
+reset; rm -f "$STATE/gpu"
+run_once
+check "once no gpu"             grep -qx 'GPU unknown, system 45C, no fan percent (cannot read GPU temp)' "$STATE/out"
+reset; : > "$STATE/sdr"
+run_once
+check "once no sensors"         grep -qx 'GPU 45C, system unknown, no fan percent (cannot read system sensors)' "$STATE/out"
+
+# 34. --once reads the settings file like systemd does.
+reset; printf '70' > "$STATE/gpu"
+printf 'GPU_MAX=90\nDAY_CURVE=70:33,0:17\n' > "$STATE/settings"
+run_once
+check "once settings: file used" grep -qx 'GPU 70C, system 45C, day curve, fans 33%' "$STATE/out"
+
+# 35. --once with a bad setting exits 1 and prints the error to stderr.
+reset; GPU_MAX=12 run_once
+check "once bad setting: rc 1"   grep -qx '1' "$STATE/rc"
+check "once bad setting: err"    grep -qx "p4-fan: bad GPU_MAX '12' in /etc/default/p4-fan; want a number from 30 to 120" "$STATE/err"
+check "once bad setting: no calls" [ ! -s "$STATE/calls" ]
 
 if [ "$FAILED" -eq 0 ]; then
   echo "All tests passed."
