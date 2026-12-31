@@ -123,6 +123,13 @@ into `p4-fan.sh`. If a curve is malformed, the script logs an error and exits,
 so the fans stay with iDRAC. Some R620s report fan warnings below about
 12-15%.
 
+At start-up the script checks the numeric settings: `VMID` 100-999999999,
+`QUIET_FROM` and `QUIET_UNTIL` 0-23, `INTERVAL` and `CMD_TIMEOUT` 1-3600,
+`HYSTERESIS` 0-20, `DROP_DELAY` 0-3600, `SYSTEM_MAX` and `GPU_MAX` 30-120. A
+value that is not a number in range (for example a quoted value, which systemd
+passes through unchanged) logs one error, the script exits, and the fans stay
+with iDRAC.
+
 ## Test
 
 ```bash
@@ -133,8 +140,8 @@ Runs `p4-fan.sh` with fake `qm`, `ipmitool`, `logger`, `sleep` and
 `systemd-notify` commands. It covers normal control, failed fan commands,
 sensor read failures, hung calls, the watchdog heartbeat and `INTERVAL`
 shortening, the GPU limit, the hot-sensor fallback, the night curve, custom or
-malformed curves from the settings, and the hysteresis and delay before
-stepping down. No R620, root or IPMI needed.
+malformed curves from the settings, the start-up setting checks, and the
+hysteresis and delay before stepping down. No R620, root or IPMI needed.
 
 ## Update
 

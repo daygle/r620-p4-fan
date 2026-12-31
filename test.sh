@@ -90,8 +90,12 @@ EOF
 
 cat > "$BIN/date" <<'EOF'
 #!/bin/bash
-# fake date: +%s reads the fake clock; other formats use the real date
-if [ "$1" = "+%s" ]; then cat "$STATE/clock" 2>/dev/null || echo 1000; else exec "$REAL_DATE" "$@"; fi
+# fake date: +%s reads the fake clock, +%H is always 12; else use real date
+case "$1" in
+  +%s) cat "$STATE/clock" 2>/dev/null || echo 1000 ;;
+  +%H) echo 12 ;;
+  *) exec "$REAL_DATE" "$@" ;;
+esac
 EOF
 
 if ! command -v jq >/dev/null; then
@@ -115,9 +119,11 @@ reset() {   # fresh state: cool GPU, cool sensors, 3 loop passes, clock 1000
 hot() { printf 'CPU Temp | 01h | ok | 80 degrees C\n' > "$STATE/sdr_hot"; }
 
 run() {   # run p4-fan.sh: quiet_from quiet_until [cmd_timeout] [watchdog_usec] [interval]
-  PATH="$BIN:$PATH" STATE="$STATE" VMID=100 \
+  PATH="$BIN:$PATH" STATE="$STATE" VMID="${VMID:-100}" \
     QUIET_FROM="$1" QUIET_UNTIL="$2" \
     CMD_TIMEOUT="${3:-15}" WATCHDOG_USEC="${4:-}" INTERVAL="${5:-30}" \
+    HYSTERESIS="${HYSTERESIS:-}" DROP_DELAY="${DROP_DELAY:-}" \
+    SYSTEM_MAX="${SYSTEM_MAX:-}" GPU_MAX="${GPU_MAX:-}" \
     DAY_CURVE="${DAY_CURVE:-}" QUIET_CURVE="${QUIET_CURVE:-}" \
     timeout 10 bash "$DIR/p4-fan.sh" >/dev/null 2>&1
 }
@@ -182,9 +188,9 @@ check "hot sensor: fallback logged"  grep -qx 'system sensor 80C >= 75C; iDRAC a
 check "hot sensor: auto twice"       [ "$(grep -c '0x01 0x01' "$STATE/calls")" -eq 2 ]
 check "hot sensor: not set again"    [ "$(grep -c '0x02 0xff' "$STATE/calls")" -eq 1 ]
 
-# 8. Night curve: 70 C gives 25% (the day curve gives 30%).
+# 8. Night curve: 70 C gives 25% (the day curve gives 30%). Fake hour is 12.
 reset; printf '70' > "$STATE/gpu"
-run 0 24
+run 0 23
 check "night curve: 70C -> 25%"      grep -qx 'raw 0x30 0x30 0x02 0xff 0x19' "$STATE/calls"
 check "night curve: journal line"    grep -qx 'GPU 70C (quiet) -> fans 25%' "$STATE/journal"
 
@@ -254,7 +260,7 @@ check "custom day curve: journal line"    grep -qx 'GPU 65C (day) -> fans 35%' "
 
 # 19. A custom quiet curve with no matching step uses the last step's percent.
 reset; printf '70' > "$STATE/gpu"
-QUIET_CURVE='90:50,80:30' run 0 24
+QUIET_CURVE='90:50,80:30' run 0 23
 check "custom quiet curve: last step"     grep -qx 'raw 0x30 0x30 0x02 0xff 0x1e' "$STATE/calls"
 check "custom quiet curve: journal line"  grep -qx 'GPU 70C (quiet) -> fans 30%' "$STATE/journal"
 
@@ -288,6 +294,37 @@ run 0 0
 check "hysteresis: 30% kept"          grep -qx '1000 raw 0x30 0x30 0x02 0xff 0x1e' "$STATE/setpct_log"
 check "hysteresis: only one change"   [ "$(wc -l < "$STATE/setpct_log")" -eq 1 ]
 check "hysteresis: no 25% call"       [ "$(grep -c '0x19' "$STATE/calls")" -eq 0 ]
+
+# 24. Bad numeric settings: one clear error, no ipmitool calls, no loop.
+reset; VMID='"100"' run 0 0
+check "bad VMID: one error"        [ "$(wc -l < "$STATE/journal")" -eq 1 ]
+check "bad VMID: logged"           grep -qx "bad VMID '\"100\"' in /etc/default/p4-fan; want a number from 100 to 999999999" "$STATE/journal"
+check "bad VMID: no fan calls"     [ ! -s "$STATE/calls" ]
+
+reset; run '8x' 0
+check "bad QUIET_FROM: logged"     grep -qx "bad QUIET_FROM '8x' in /etc/default/p4-fan; want a number from 0 to 23" "$STATE/journal"
+check "bad QUIET_FROM: no calls"   [ ! -s "$STATE/calls" ]
+
+reset; run 0 25
+check "bad QUIET_UNTIL: logged"    grep -qx "bad QUIET_UNTIL '25' in /etc/default/p4-fan; want a number from 0 to 23" "$STATE/journal"
+
+reset; run 0 0 15 '' '5m'
+check "bad INTERVAL: logged"       grep -qx "bad INTERVAL '5m' in /etc/default/p4-fan; want a number from 1 to 3600" "$STATE/journal"
+
+reset; run 0 0 '1x'
+check "bad CMD_TIMEOUT: logged"    grep -qx "bad CMD_TIMEOUT '1x' in /etc/default/p4-fan; want a number from 1 to 3600" "$STATE/journal"
+
+reset; HYSTERESIS='2C' run 0 0
+check "bad HYSTERESIS: logged"     grep -qx "bad HYSTERESIS '2C' in /etc/default/p4-fan; want a number from 0 to 20" "$STATE/journal"
+
+reset; DROP_DELAY=-1 run 0 0
+check "bad DROP_DELAY: logged"     grep -qx "bad DROP_DELAY '-1' in /etc/default/p4-fan; want a number from 0 to 3600" "$STATE/journal"
+
+reset; SYSTEM_MAX='75C' run 0 0
+check "bad SYSTEM_MAX: logged"     grep -qx "bad SYSTEM_MAX '75C' in /etc/default/p4-fan; want a number from 30 to 120" "$STATE/journal"
+
+reset; GPU_MAX=12 run 0 0
+check "bad GPU_MAX: logged"        grep -qx "bad GPU_MAX '12' in /etc/default/p4-fan; want a number from 30 to 120" "$STATE/journal"
 
 if [ "$FAILED" -eq 0 ]; then
   echo "All tests passed."

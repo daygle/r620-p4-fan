@@ -6,6 +6,8 @@
 #     hard past 78 C.
 #   - Fans step up at once and step down only after HYSTERESIS degrees below
 #     the step and DROP_DELAY seconds of wanting the lower speed.
+#   - Checks the numeric settings and the curves at start-up; a bad value logs
+#     one error and exits before the fans are touched.
 #   - Hands the fans back to iDRAC automatic (set iDRAC to Maximum performance
 #     + Low Offset as the fallback) when it cannot read the GPU or the system
 #     sensors 3 times in a row, when a CPU/exhaust sensor reaches SYSTEM_MAX,
@@ -93,6 +95,28 @@ fan_curve() {   # fan_curve "TEMP:PCT,..." GPU_C -> fan %
   done
   echo "$pct"
 }
+
+check_number() {   # name value min max: log one error and exit on a bad setting
+  local name=$1 v=$2 lo=$3 hi=$4
+  case $v in
+    ''|*[!0-9]*) ;;
+    *) [ "$v" -ge "$lo" ] && [ "$v" -le "$hi" ] && return 0 ;;
+  esac
+  logger -t p4-fan "bad $name '$v' in /etc/default/p4-fan; want a number from $lo to $hi"
+  exit 1
+}
+
+# A typo or a quoted value (systemd keeps quotes, bash drops them) stops here
+# before the fans are touched, so iDRAC stays in control.
+check_number VMID        "$VMID"        100 999999999
+check_number QUIET_FROM  "$QUIET_FROM"  0   23
+check_number QUIET_UNTIL "$QUIET_UNTIL" 0   23
+check_number INTERVAL    "$INTERVAL"    1   3600
+check_number CMD_TIMEOUT "$CMD_TIMEOUT" 1   3600
+check_number HYSTERESIS  "$HYSTERESIS"  0   20
+check_number DROP_DELAY  "$DROP_DELAY"  0   3600
+check_number SYSTEM_MAX  "$SYSTEM_MAX"  30  120
+check_number GPU_MAX     "$GPU_MAX"     30  120
 
 if ! valid_curve "$DAY_CURVE" || ! valid_curve "$QUIET_CURVE"; then
   logger -t p4-fan "bad DAY_CURVE or QUIET_CURVE in /etc/default/p4-fan; want TEMP:PCT steps like 80:60,68:30,0:20"
