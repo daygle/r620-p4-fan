@@ -17,6 +17,8 @@ night.
   `qm guest exec <VMID> -- nvidia-smi ...` (the passed-through card is only
   visible inside the VM).
 - Logs each fan change to the journal (`journalctl -t p4-fan`).
+- After each fan change it reads the fan RPMs (`ipmitool sdr type fan`) and
+  logs a warning if a fan still reads 0 RPM.
 
 Default curves (`DAY_CURVE` / `QUIET_CURVE` in `/etc/default/p4-fan`):
 
@@ -165,8 +167,8 @@ Runs `p4-fan.sh` with fake `qm`, `ipmitool`, `logger`, `sleep` and
 sensor read failures, hung calls, the watchdog heartbeat and `INTERVAL`
 shortening, the GPU limit, the hot-sensor fallback, the night curve, custom or
 malformed curves from the settings, the start-up setting checks, the
-hysteresis and delay before stepping down, and the status file. No R620, root
-or IPMI needed.
+hysteresis and delay before stepping down, the status file and the fan RPM
+warning. No R620, root or IPMI needed.
 
 ## Update
 

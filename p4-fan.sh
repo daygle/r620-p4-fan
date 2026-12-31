@@ -10,6 +10,8 @@
 #     one error and exits before the fans are touched.
 #   - Writes STATUS_FILE in Prometheus textfile format: GPU and system temp,
 #     fan percent, and 1 when p4-fan controls the fans or 0 when iDRAC does.
+#   - After a fan change, reads the fan RPMs and logs a warning if a fan still
+#     reads 0 RPM.
 #   - Hands the fans back to iDRAC automatic (set iDRAC to Maximum performance
 #     + Low Offset as the fallback) when it cannot read the GPU or the system
 #     sensors 3 times in a row, when a CPU/exhaust sensor reaches SYSTEM_MAX,
@@ -68,6 +70,17 @@ gpu_temp() {   # print the GPU temp (0-120 C), or nothing on a bad read
 system_temp() {   # hottest IPMI temperature sensor (inlet, exhaust, CPUs)
   timeout -k 5 "$CMD_TIMEOUT" ipmitool sdr type temperature 2>/dev/null \
     | grep -oE '[0-9]+ degrees C' | grep -oE '^[0-9]+' | sort -n | tail -1
+}
+
+check_fans() {   # warn when a fan still reads 0 RPM after a speed change
+  local zeros
+  zeros=$(timeout -k 5 "$CMD_TIMEOUT" ipmitool sdr type fan 2>/dev/null \
+    | awk -F'|' '{ r=$NF; gsub(/^[ \t]+|[ \t]+$/, "", r)
+                   if (r ~ /^0+(\.0+)? *RPM$/) { n=$1; gsub(/^[ \t]+|[ \t]+$/, "", n); print n } }')
+  zeros=${zeros//$'\n'/, }
+  if [ -n "$zeros" ]; then
+    logger -t p4-fan "warning: fans still at 0 RPM after setting ${last}%: ${zeros}"
+  fi
 }
 
 is_quiet() {
@@ -229,6 +242,7 @@ while true; do
         if [ "$target" != "$last" ] && setpct "$target"; then
           last=$target; down_since=""
           logger -t p4-fan "GPU ${t}C (${which}) -> fans ${target}%"
+          check_fans
         fi
       fi
     fi

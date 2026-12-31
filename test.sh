@@ -35,7 +35,7 @@ cat > "$BIN/ipmitool" <<'EOF'
 echo "$*" >> "$STATE/calls"
 name=""
 if [ "$1" = "sdr" ]; then
-  name=sdr
+  if [ "$3" = "fan" ]; then name=fan; else name=sdr; fi
 else
   case "$4 $5" in
     "0x01 0x01") name=auto ;;      # iDRAC automatic
@@ -51,6 +51,10 @@ h=$(cat "$STATE/hang_$name" 2>/dev/null || echo 0)
 if [ -n "$name" ] && [ "$h" -gt 0 ]; then
   echo $((h - 1)) > "$STATE/hang_$name"; touch "$STATE/hung_$name"
   exec "$REAL_SLEEP" 30
+fi
+if [ "$name" = "fan" ]; then
+  cat "$STATE/fans" 2>/dev/null
+  exit 0
 fi
 if [ "$name" = "sdr" ]; then
   n=$(cat "$STATE/sdr_calls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/sdr_calls"
@@ -114,6 +118,7 @@ reset() {   # fresh state: cool GPU, cool sensors, 3 loop passes, clock 1000
   echo 1000 > "$STATE/clock"
   printf '45' > "$STATE/gpu"
   printf 'CPU Temp | 01h | ok | 45 degrees C\nExhaust Temp | 02h | ok | 38 degrees C\n' > "$STATE/sdr"
+  printf 'Fan1A RPM | 30h | ok | 12.1 | 4800 RPM\nFan1B RPM | 31h | ok | 12.1 | 4800 RPM\n' > "$STATE/fans"
   echo 3 > "$STATE/stop_after"
 }
 
@@ -358,6 +363,21 @@ reset
 STATUS_FILE="$STATE/no/such/dir/status" run 0 0
 check "status write fails: logged once" [ "$(grep -c '^cannot write status file ' "$STATE/journal")" -eq 1 ]
 check "status write fails: fans set"    grep -qx 'GPU 45C (day) -> fans 20%' "$STATE/journal"
+
+# 29. Fan RPMs are read after a fan change, with no warning when all spin.
+reset
+run 0 0
+check "fans: rpm read after change"  grep -qx 'sdr type fan' "$STATE/calls"
+check "fans: rpm read once"          [ "$(grep -c '^sdr type fan' "$STATE/calls")" -eq 1 ]
+check "fans: no warning"             [ "$(grep -c '^warning: ' "$STATE/journal")" -eq 0 ]
+
+# 30. A fan that still reads 0 RPM logs one warning with its name.
+reset
+printf 'Fan1A RPM | 30h | ok | 12.1 | 4800 RPM\nFan3A RPM | 32h | ok | 12.1 | 0 RPM\nFan4A RPM | 33h | ok | 12.1 | 0.00 RPM\nFan6 RPM | 36h | ns | 12.1 | No Reading\n' > "$STATE/fans"
+run 0 0
+check "fans: 0 RPM warning"         grep -qx 'warning: fans still at 0 RPM after setting 20%: Fan3A RPM, Fan4A RPM' "$STATE/journal"
+check "fans: warning once"          [ "$(grep -c '^warning: fans still at 0 RPM' "$STATE/journal")" -eq 1 ]
+check "fans: change still logged"   grep -qx 'GPU 45C (day) -> fans 20%' "$STATE/journal"
 
 if [ "$FAILED" -eq 0 ]; then
   echo "All tests passed."
