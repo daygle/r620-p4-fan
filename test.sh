@@ -443,10 +443,27 @@ reset
 run 0 0
 check "status fans: none zero"      grep -qx 'p4_fan_zero_rpm_fans 0' "$STATE/status_during"
 
-# 38. The status file leaves the fan count out when no fan can be read.
+# 38. The status file leaves the fans out when no fan can be read.
 reset; rm -f "$STATE/fans"
 run 0 0
-check "status fans: unknown omitted" [ "$(grep -c '^p4_fan_zero_rpm_fans ' "$STATE/status_during")" -eq 0 ]
+check "status fans: count omitted"  [ "$(grep -c '^p4_fan_zero_rpm_fans ' "$STATE/status_during")" -eq 0 ]
+check "status fans: rpm omitted"    [ "$(grep -c '^p4_fan_rpm' "$STATE/status_during")" -eq 0 ]
+
+# 39. The status file has one RPM series per fan, without the RPM suffix.
+reset
+run 0 0
+check "status rpm: Fan1A"          grep -qx 'p4_fan_rpm{fan="Fan1A"} 4800' "$STATE/status_during"
+check "status rpm: Fan1B"          grep -qx 'p4_fan_rpm{fan="Fan1B"} 4800' "$STATE/status_during"
+check "status rpm: two series"     [ "$(grep -c '^p4_fan_rpm{' "$STATE/status_during")" -eq 2 ]
+
+# 40. A dead fan reads 0 in its own series; a fan without a value is left out.
+reset
+printf 'Fan1A RPM | 30h | ok | 12.1 | 4800 RPM\nFan3A RPM | 32h | ok | 12.1 | 0 RPM\nFan4A RPM | 33h | ok | 12.1 | 0.00 RPM\nFan6 RPM | 36h | ns | 12.1 | No Reading\n' > "$STATE/fans"
+run 0 0
+check "status rpm: dead fan 0"     grep -qx 'p4_fan_rpm{fan="Fan3A"} 0' "$STATE/status_during"
+check "status rpm: dead fan 0.00"  grep -qx 'p4_fan_rpm{fan="Fan4A"} 0' "$STATE/status"
+check "status rpm: live fan kept"  grep -qx 'p4_fan_rpm{fan="Fan1A"} 4800' "$STATE/status_during"
+check "status rpm: No Reading out" [ "$(grep -c 'fan="Fan6"' "$STATE/status_during")" -eq 0 ]
 
 if [ "$FAILED" -eq 0 ]; then
   echo "All tests passed."

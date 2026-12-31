@@ -9,8 +9,8 @@
 #   - Checks the numeric settings and the curves at start-up; a bad value logs
 #     one error and exits before the fans are touched.
 #   - Writes STATUS_FILE in Prometheus textfile format: GPU and system temp,
-#     fan percent, the number of fans reading 0 RPM, and 1 when p4-fan
-#     controls the fans or 0 when iDRAC does.
+#     fan percent, the RPM of each fan, the number of fans reading 0 RPM, and
+#     1 when p4-fan controls the fans or 0 when iDRAC does.
 #   - Reads the fan RPMs every pass; logs a warning if a fan still reads 0 RPM
 #     after a fan change.
 #   - With --once, prints the readings, the active curve and the fan percent
@@ -101,20 +101,26 @@ system_temp() {   # hottest IPMI temperature sensor (inlet, exhaust, CPUs)
     | grep -oE '[0-9]+ degrees C' | grep -oE '^[0-9]+' | sort -n | tail -1
 }
 
-read_fans() {   # read fan RPMs: sets fan_zero (count) and fan_zero_names
-  local out
-  fan_zero=""; fan_zero_names=""
+read_fans() {   # read fan RPMs: sets fan_zero, fan_zero_names and fan_metrics
+  local out rest
+  fan_zero=""; fan_zero_names=""; fan_metrics=""
   out=$(timeout -k 5 "$CMD_TIMEOUT" ipmitool sdr type fan 2>/dev/null \
     | awk -F'|' '{ r=$NF; gsub(/^[ \t]+|[ \t]+$/, "", r)
                    n=$1; gsub(/^[ \t]+|[ \t]+$/, "", n)
                    if (r ~ /^[0-9]+(\.[0-9]+)? *RPM$/) {
-                     total++
-                     if (r ~ /^0+(\.0+)? *RPM$/) { zeros++; names = names (names ? ", " : "") n }
+                     total++; rpm=r; sub(/ *RPM$/, "", rpm)
+                     if (r ~ /^0+(\.0+)? *RPM$/) { zeros++; rpm="0"; names = names (names ? ", " : "") n }
+                     fn=n; sub(/ RPM$/, "", fn)
+                     gsub(/\\/, "\\\\", fn); gsub(/"/, "\\\"", fn)
+                     lines = lines "p4_fan_rpm{fan=\"" fn "\"} " rpm "\n"
                    } }
-                 END { if (total) { print zeros + 0; print names } }')
+                 END { if (total) printf "%d\n%s\n%s", zeros + 0, names, lines }')
   [ -n "$out" ] || return 0
   fan_zero=${out%%$'\n'*}
-  if [ "$fan_zero" = "$out" ]; then fan_zero_names=""; else fan_zero_names=${out#*$'\n'}; fi
+  rest=${out#*$'\n'}
+  if [ "$fan_zero" = "$out" ]; then return 0; fi
+  fan_zero_names=${rest%%$'\n'*}
+  if [ "$fan_zero_names" != "$rest" ]; then fan_metrics=${rest#*$'\n'}; fi
 }
 
 is_quiet() {
@@ -158,6 +164,9 @@ status_write() {   # status_write GPU_C SYS_C: write the Prometheus textfile
     echo "# HELP p4_fan_speed_percent Fan percent set by p4-fan."
     echo "# TYPE p4_fan_speed_percent gauge"
     if [ "$mode" = manual ] && [ -n "$last" ]; then echo "p4_fan_speed_percent $last"; fi
+    echo "# HELP p4_fan_rpm Fan speed in RPM, one series per fan."
+    echo "# TYPE p4_fan_rpm gauge"
+    if [ -n "$fan_metrics" ]; then printf '%s\n' "$fan_metrics"; fi
     echo "# HELP p4_fan_zero_rpm_fans Number of fans that read 0 RPM."
     echo "# TYPE p4_fan_zero_rpm_fans gauge"
     if [ -n "$fan_zero" ]; then echo "p4_fan_zero_rpm_fans $fan_zero"; fi
@@ -251,7 +260,7 @@ on_exit() {   # hand the fans to iDRAC and show that in the status file
 
 trap 'exit 0' INT TERM
 trap 'on_exit' EXIT
-fails=0; last=""; mode=auto; down_since=""; status_err=""; fan_zero=""; fan_zero_names=""
+fails=0; last=""; mode=auto; down_since=""; status_err=""; fan_zero=""; fan_zero_names=""; fan_metrics=""
 logger -t p4-fan "started (VM $VMID, quiet ${QUIET_FROM}:00-${QUIET_UNTIL}:00)"
 status_write "" ""
 while true; do

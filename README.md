@@ -17,9 +17,10 @@ night.
   `qm guest exec <VMID> -- nvidia-smi ...` (the passed-through card is only
   visible inside the VM).
 - Logs each fan change to the journal (`journalctl -t p4-fan`).
-- Reads the fan RPMs on every pass (`ipmitool sdr type fan`), puts the count
-  of fans at 0 RPM in the status file, and logs a warning after a fan change
-  if a fan still reads 0 RPM.
+- Reads the fan RPMs on every pass (`ipmitool sdr type fan`), puts each fan's
+  speed (`p4_fan_rpm`) and the count of fans at 0 RPM (`p4_fan_zero_rpm_fans`)
+  in the status file, and logs a warning after a fan change if a fan still
+  reads 0 RPM.
 
 Default curves (`DAY_CURVE` / `QUIET_CURVE` in `/etc/default/p4-fan`):
 
@@ -161,6 +162,7 @@ cannot be written, the script logs one error and keeps running.
 | `p4_fan_gpu_temp_c` | GPU temperature (°C) |
 | `p4_fan_system_temp_c` | Hottest IPMI temperature sensor (°C) |
 | `p4_fan_speed_percent` | Fan percent set by `p4-fan` |
+| `p4_fan_rpm{fan="Fan1A"}` | Fan speed in RPM, one series per fan |
 | `p4_fan_zero_rpm_fans` | Number of fans that read 0 RPM (`0` = every fan spins) |
 | `p4_fan_control` | `1` while `p4-fan` controls the fans, `0` while iDRAC does |
 
@@ -173,8 +175,12 @@ dead fan:
 - alert: P4FanOnIDrac
   expr: p4_fan_control == 0
 - alert: P4FanFanDead
-  expr: p4_fan_zero_rpm_fans > 0
+  expr: p4_fan_rpm == 0
+  annotations:
+    summary: "Fan {{ $labels.fan }} reads 0 RPM"
 ```
+
+Use `expr: p4_fan_zero_rpm_fans > 0` for one alert that does not name the fan.
 
 ## Test
 
@@ -187,8 +193,9 @@ Runs `p4-fan.sh` with fake `qm`, `ipmitool`, `logger`, `sleep` and
 sensor read failures, hung calls, the watchdog heartbeat and `INTERVAL`
 shortening, the GPU limit, the hot-sensor fallback, the night curve, custom or
 malformed curves from the settings, the start-up setting checks, the
-hysteresis and delay before stepping down, the status file, the fan RPM state
-and warning, and the `--once` dry run. No R620, root or IPMI needed.
+hysteresis and delay before stepping down, the status file, the per-fan RPM
+metrics, the fan RPM warning and the `--once` dry run. No R620, root or IPMI
+needed.
 
 ## Update
 
