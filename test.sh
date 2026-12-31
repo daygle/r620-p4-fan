@@ -7,7 +7,8 @@ BIN=$(mktemp -d) || exit 1
 STATE=$(mktemp -d) || exit 1
 trap 'rm -rf "$BIN" "$STATE"' EXIT
 REAL_SLEEP=$(command -v sleep)
-export STATE REAL_SLEEP
+REAL_DATE=$(command -v date)
+export STATE REAL_SLEEP REAL_DATE
 
 cat > "$BIN/qm" <<'EOF'
 #!/bin/bash
@@ -22,8 +23,8 @@ from=$(cat "$STATE/gpu_fail_from" 2>/dev/null || echo 0)
 cnt=$(cat "$STATE/gpu_fail_cnt" 2>/dev/null || echo 0)
 if [ "$from" -gt 0 ] && [ "$n" -ge "$from" ] && [ "$n" -lt $((from + cnt)) ]; then exit 1; fi
 t=$(cat "$STATE/gpu" 2>/dev/null)
-from=$(cat "$STATE/gpu_hot_from" 2>/dev/null || echo 0)
-if [ "$from" -gt 0 ] && [ "$n" -ge "$from" ]; then t=$(cat "$STATE/gpu_hot" 2>/dev/null); fi
+from=$(cat "$STATE/gpu_after_from" 2>/dev/null || echo 0)
+if [ "$from" -gt 0 ] && [ "$n" -ge "$from" ]; then t=$(cat "$STATE/gpu_after" 2>/dev/null); fi
 [ -n "$t" ] || exit 1
 printf '{"out-data": "%s\\n"}\n' "$t"
 EOF
@@ -41,6 +42,9 @@ else
     "0x01 0x00") name=manual ;;    # manual control
     "0x02 0xff") name=setpct ;;    # set fan percent
   esac
+fi
+if [ "$name" = "setpct" ]; then
+  echo "$(cat "$STATE/clock" 2>/dev/null || echo 0) $*" >> "$STATE/setpct_log"
 fi
 # hang: sleep for 30 s so the script's timeout has to kill us
 h=$(cat "$STATE/hang_$name" 2>/dev/null || echo 0)
@@ -70,8 +74,10 @@ EOF
 
 cat > "$BIN/sleep" <<'EOF'
 #!/bin/bash
-# fake sleep: record the interval, count loop passes and stop after stop_after
+# fake sleep: advance the fake clock, record the interval, count loop passes
+# and stop after stop_after
 echo "$*" >> "$STATE/sleep_arg"
+echo $(( $(cat "$STATE/clock" 2>/dev/null || echo 1000) + $* )) > "$STATE/clock"
 n=$(cat "$STATE/sleeps" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/sleeps"
 if [ "$n" -ge "$(cat "$STATE/stop_after" 2>/dev/null || echo 1)" ]; then kill -TERM "$PPID"; fi
 EOF
@@ -80,6 +86,12 @@ cat > "$BIN/systemd-notify" <<'EOF'
 #!/bin/bash
 # fake systemd-notify: record each watchdog ping
 echo "$*" >> "$STATE/notify"
+EOF
+
+cat > "$BIN/date" <<'EOF'
+#!/bin/bash
+# fake date: +%s reads the fake clock; other formats use the real date
+if [ "$1" = "+%s" ]; then cat "$STATE/clock" 2>/dev/null || echo 1000; else exec "$REAL_DATE" "$@"; fi
 EOF
 
 if ! command -v jq >/dev/null; then
@@ -92,8 +104,9 @@ chmod +x "$BIN"/*
 
 FAILED=0
 
-reset() {   # fresh state: cool GPU, cool sensors, 3 loop passes
+reset() {   # fresh state: cool GPU, cool sensors, 3 loop passes, clock 1000
   rm -f "$STATE"/*
+  echo 1000 > "$STATE/clock"
   printf '45' > "$STATE/gpu"
   printf 'CPU Temp | 01h | ok | 45 degrees C\nExhaust Temp | 02h | ok | 38 degrees C\n' > "$STATE/sdr"
   echo 3 > "$STATE/stop_after"
@@ -221,7 +234,7 @@ run 0 0 60 180000000
 check "short watchdog: logged"       grep -qx 'watchdog 180s is too short for CMD_TIMEOUT 60s; raise WatchdogSec in p4-fan.service' "$STATE/journal"
 
 # 16. A very hot GPU hands the fans back to iDRAC auto.
-reset; printf '85' > "$STATE/gpu_hot"; echo 2 > "$STATE/gpu_hot_from"; echo 4 > "$STATE/stop_after"
+reset; printf '85' > "$STATE/gpu_after"; echo 2 > "$STATE/gpu_after_from"; echo 4 > "$STATE/stop_after"
 run 0 0
 check "gpu limit: fallback logged"   grep -qx 'GPU 85C >= 84C; iDRAC auto' "$STATE/journal"
 check "gpu limit: auto twice"        [ "$(grep -c '0x01 0x01' "$STATE/calls")" -eq 2 ]
@@ -250,6 +263,31 @@ reset
 DAY_CURVE='80:60,0:120' run 0 0
 check "bad curve: logged"          grep -qx 'bad DAY_CURVE or QUIET_CURVE in /etc/default/p4-fan; want TEMP:PCT steps like 80:60,68:30,0:20' "$STATE/journal"
 check "bad curve: no fan calls"    [ ! -s "$STATE/calls" ]
+
+# 21. Stepping down waits for DROP_DELAY (120 s) after hysteresis allows it.
+# Pass 1: 70 C -> 30% at clock 1000. From pass 2: 58 C wants 20%. The drop
+# happens at pass 6 (clock 1150), 120 s after the lower speed was first wanted.
+reset; printf '70' > "$STATE/gpu"; printf '58' > "$STATE/gpu_after"; echo 2 > "$STATE/gpu_after_from"; echo 8 > "$STATE/stop_after"
+run 0 0
+check "drop delay: 30% set first"     grep -qx '1000 raw 0x30 0x30 0x02 0xff 0x1e' "$STATE/setpct_log"
+check "drop delay: 20% set at +120s"  grep -qx '1150 raw 0x30 0x30 0x02 0xff 0x14' "$STATE/setpct_log"
+check "drop delay: only two changes"  [ "$(wc -l < "$STATE/setpct_log")" -eq 2 ]
+check "drop delay: journal line"      grep -qx 'GPU 58C (day) -> fans 20%' "$STATE/journal"
+
+# 22. Stepping up happens at once, with no delay.
+reset; printf '45' > "$STATE/gpu"; printf '72' > "$STATE/gpu_after"; echo 2 > "$STATE/gpu_after_from"; echo 4 > "$STATE/stop_after"
+run 0 0
+check "step up: 20% at clock 1000"    grep -qx '1000 raw 0x30 0x30 0x02 0xff 0x14' "$STATE/setpct_log"
+check "step up: 40% at clock 1030"    grep -qx '1030 raw 0x30 0x30 0x02 0xff 0x28' "$STATE/setpct_log"
+check "step up: only two changes"     [ "$(wc -l < "$STATE/setpct_log")" -eq 2 ]
+
+# 23. Hysteresis holds the current speed near a step: at 66 C (2 C below the
+# 68 C step) the fans stay at 30% instead of dropping to 25%.
+reset; printf '70' > "$STATE/gpu"; printf '66' > "$STATE/gpu_after"; echo 2 > "$STATE/gpu_after_from"; echo 8 > "$STATE/stop_after"
+run 0 0
+check "hysteresis: 30% kept"          grep -qx '1000 raw 0x30 0x30 0x02 0xff 0x1e' "$STATE/setpct_log"
+check "hysteresis: only one change"   [ "$(wc -l < "$STATE/setpct_log")" -eq 1 ]
+check "hysteresis: no 25% call"       [ "$(grep -c '0x19' "$STATE/calls")" -eq 0 ]
 
 if [ "$FAILED" -eq 0 ]; then
   echo "All tests passed."

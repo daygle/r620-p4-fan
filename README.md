@@ -104,6 +104,8 @@ remove quotes).
 | `QUIET_FROM` / `QUIET_UNTIL` | `20` / `7` | Night curve hours, host local time (`timedatectl`) |
 | `DAY_CURVE` | `80:60,76:50,72:40,68:30,62:25,0:20` | Day fan curve: `TEMP:PCT` steps, highest first |
 | `QUIET_CURVE` | `82:40,78:35,74:30,68:25,62:20,0:15` | Night fan curve: `TEMP:PCT` steps, highest first |
+| `HYSTERESIS` | `2` | Degrees below a step before the fans step down |
+| `DROP_DELAY` | `120` | Seconds at a lower speed before the fans step down |
 | `SYSTEM_MAX` | `75` | Sensor temperature that hands control back to iDRAC |
 | `GPU_MAX` | `84` | GPU temperature that hands control back to iDRAC |
 | `INTERVAL` | `30` | Seconds between checks; shortened at start-up to fit the 180 s watchdog |
@@ -111,7 +113,11 @@ remove quotes).
 
 `DAY_CURVE` and `QUIET_CURVE` are comma-separated `TEMP:PERCENT` steps, highest
 temperature first. The first step the GPU temperature reaches sets the fans;
-if it is below every step, the percent of the last step is used. An install
+if it is below every step, the percent of the last step is used. Fans step up
+at once, but step down only when the GPU is `HYSTERESIS` degrees (2) below the
+step and the lower speed has been wanted for `DROP_DELAY` seconds (120), so
+the speed does not flap near a step. Set `DROP_DELAY=0` to step down at once.
+An install
 whose `/etc/default/p4-fan` has no curve lines uses the same defaults built
 into `p4-fan.sh`. If a curve is malformed, the script logs an error and exits,
 so the fans stay with iDRAC. Some R620s report fan warnings below about
@@ -126,8 +132,9 @@ so the fans stay with iDRAC. Some R620s report fan warnings below about
 Runs `p4-fan.sh` with fake `qm`, `ipmitool`, `logger`, `sleep` and
 `systemd-notify` commands. It covers normal control, failed fan commands,
 sensor read failures, hung calls, the watchdog heartbeat and `INTERVAL`
-shortening, the GPU limit, the hot-sensor fallback, the night curve and
-custom or malformed curves from the settings. No R620, root or IPMI needed.
+shortening, the GPU limit, the hot-sensor fallback, the night curve, custom or
+malformed curves from the settings, and the hysteresis and delay before
+stepping down. No R620, root or IPMI needed.
 
 ## Update
 

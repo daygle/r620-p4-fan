@@ -18,6 +18,12 @@ DAY_CURVE=80:60,76:50,72:40,68:30,62:25,0:20
 # Night: quieter, lets the card run ~70-75 C and ramps hard past 78 C.
 QUIET_CURVE=82:40,78:35,74:30,68:25,62:20,0:15
 
+# Fans step up at once, but step down only when the GPU is HYSTERESIS degrees
+# below the step and the lower speed has been wanted for DROP_DELAY seconds.
+# Set DROP_DELAY=0 to step down at once.
+HYSTERESIS=2
+DROP_DELAY=120
+
 # Any IPMI temperature sensor (CPUs, exhaust) at or above this hands the fans
 # back to iDRAC automatic control.
 SYSTEM_MAX=75

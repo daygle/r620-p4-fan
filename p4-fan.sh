@@ -4,6 +4,8 @@
 #   - Day: normal curve (DAY_CURVE), aims for ~65-70 C.
 #   - Night: quieter curve (QUIET_CURVE), lets the card run ~70-75 C, ramps
 #     hard past 78 C.
+#   - Fans step up at once and step down only after HYSTERESIS degrees below
+#     the step and DROP_DELAY seconds of wanting the lower speed.
 #   - Hands the fans back to iDRAC automatic (set iDRAC to Maximum performance
 #     + Low Offset as the fallback) when it cannot read the GPU or the system
 #     sensors 3 times in a row, when a CPU/exhaust sensor reaches SYSTEM_MAX,
@@ -24,6 +26,8 @@ CMD_TIMEOUT=${CMD_TIMEOUT:-15}  # seconds before a hung qm or ipmitool call is k
 # step, its percent is used.
 DAY_CURVE=${DAY_CURVE:-"80:60,76:50,72:40,68:30,62:25,0:20"}
 QUIET_CURVE=${QUIET_CURVE:-"82:40,78:35,74:30,68:25,62:20,0:15"}
+HYSTERESIS=${HYSTERESIS:-2}      # degrees below a step before the fans step down
+DROP_DELAY=${DROP_DELAY:-120}   # seconds at a lower step before the fans step down
 
 auto() {   # return the fans to iDRAC automatic control; log a failure
   local err
@@ -113,7 +117,7 @@ fi
 
 trap 'exit 0' INT TERM
 trap 'auto' EXIT
-fails=0; last=""; mode=auto
+fails=0; last=""; mode=auto; down_since=""
 logger -t p4-fan "started (VM $VMID, quiet ${QUIET_FROM}:00-${QUIET_UNTIL}:00)"
 while true; do
   heartbeat
@@ -143,13 +147,27 @@ while true; do
         if auto; then mode=auto; last=""; fi
       fi
     else
-      if [ "$mode" != manual ] && manual; then mode=manual; last=""; fi
+      if [ "$mode" != manual ] && manual; then mode=manual; last=""; down_since=""; fi
       if [ "$mode" = manual ]; then
         if is_quiet; then steps=$QUIET_CURVE; which=quiet; else steps=$DAY_CURVE; which=day; fi
         pct=$(fan_curve "$steps" "$t")
-        if [ "$pct" != "$last" ] && setpct "$pct"; then
-          last=$pct
-          logger -t p4-fan "GPU ${t}C (${which}) -> fans ${pct}%"
+        target=$pct
+        if [ -n "$last" ] && [ "$pct" -lt "$last" ]; then
+          # Step down only when the GPU is HYSTERESIS degrees below the step
+          # and the lower speed has been wanted for DROP_DELAY seconds.
+          target=$(fan_curve "$steps" $((t + HYSTERESIS)))
+          if [ "$target" -ge "$last" ]; then
+            target=$last; down_since=""
+          else
+            [ -n "$down_since" ] || down_since=$(date +%s)
+            if [ $(( $(date +%s) - down_since )) -lt "$DROP_DELAY" ]; then target=$last; fi
+          fi
+        else
+          down_since=""
+        fi
+        if [ "$target" != "$last" ] && setpct "$target"; then
+          last=$target; down_since=""
+          logger -t p4-fan "GPU ${t}C (${which}) -> fans ${target}%"
         fi
       fi
     fi
