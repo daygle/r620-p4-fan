@@ -1,7 +1,6 @@
 # /etc/default/p4-fan - settings for p4-fan.service
 # After editing: systemctl restart p4-fan
-# Write plain values only: no quotes and no spaces. systemd reads this file and
-# it does not remove quotes.
+# One KEY=VALUE per line, with no comment after the value. Quotes are not needed.
 
 # Proxmox VM ID the GPU is passed through to (needs the QEMU guest agent).
 VMID=100
@@ -12,7 +11,8 @@ QUIET_UNTIL=7
 
 # Fan curves: TEMP:PERCENT steps, comma separated, highest temperature first.
 # The first step the GPU temperature reaches sets the fans; below the last
-# step, its percent is used. Day: normal curve, aims for ~65-70 C.
+# step, its percent is used. PERCENT is 1-100 and may not rise as TEMP falls.
+# Day: normal curve, aims for ~65-70 C.
 DAY_CURVE=80:60,76:50,72:40,68:30,62:25,0:20
 
 # Night: quieter, lets the card run ~70-75 C and ramps hard past 78 C.
@@ -25,7 +25,8 @@ HYSTERESIS=2
 DROP_DELAY=120
 
 # Any IPMI temperature sensor (CPUs, exhaust) at or above this hands the fans
-# back to iDRAC automatic control.
+# back to iDRAC automatic control. After this limit or GPU_MAX, iDRAC keeps the
+# fans until both readings are 5 C below their limits.
 SYSTEM_MAX=75
 
 # GPU temperature at or above this hands the fans back to iDRAC automatic

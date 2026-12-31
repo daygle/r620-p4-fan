@@ -45,7 +45,14 @@ The fans go back to **iDRAC automatic control** when:
   times in a row;
 - any IPMI temperature sensor (CPUs, exhaust) reaches `SYSTEM_MAX` (75 °C);
 - the GPU reaches `GPU_MAX` (84 °C), above the top step of both curves;
+- the fan commands fail 3 times in a row (tried again after 10 minutes);
 - the service stops or crashes (`trap` + `ExecStopPost`).
+
+After a temperature limit, iDRAC keeps the fans until the GPU and the system
+sensors are both 5 °C below their limits, so control does not flap at the
+limit. The current fan speed is also sent again every 5 minutes, in case iDRAC
+took the fans back by itself (after an iDRAC reset, for example). To give the
+fans to iDRAC yourself, stop the service.
 
 Each `qm` or `ipmitool` call is killed after `CMD_TIMEOUT` seconds (15), so a
 hung BMC or `qm` call counts as a failed read and the loop carries on.
@@ -82,9 +89,9 @@ server suddenly gets loud, the script is not in control: check
    `p4-fan.sh` from there, and `install.sh` refuses to run anywhere else.
 
    The installer creates `/etc/default/p4-fan`, installs `ipmitool` and `jq`,
-   loads the IPMI modules, enables the guest agent option on the VM, checks it
-   can read both the server's sensors and the GPU, then installs and starts
-   the service. If it has to enable the guest agent option, shut the VM down
+   loads the IPMI modules, enables the guest agent option on the VM, checks the
+   settings and that it can read both the server's sensors and the GPU, then
+   installs and starts the service. If it has to enable the guest agent option, shut the VM down
    fully, start it again, and run `install.sh` again.
 
 3. Watch it:
@@ -96,9 +103,8 @@ server suddenly gets loud, the script is not in control: check
 
 ## Configure
 
-Edit `/etc/default/p4-fan`, then `systemctl restart p4-fan`. Write plain
-values only: no quotes and no spaces (systemd reads the file and does not
-remove quotes).
+Edit `/etc/default/p4-fan`, then `systemctl restart p4-fan`. Write one
+`KEY=VALUE` per line, with no comment after the value. Quotes are not needed.
 
 | Setting | Default | |
 |---|---|---|
@@ -119,18 +125,20 @@ if it is below every step, the percent of the last step is used. Fans step up
 at once, but step down only when the GPU is `HYSTERESIS` degrees (2) below the
 step and the lower speed has been wanted for `DROP_DELAY` seconds (120), so
 the speed does not flap near a step. Set `DROP_DELAY=0` to step down at once.
-An install
-whose `/etc/default/p4-fan` has no curve lines uses the same defaults built
-into `p4-fan.sh`. If a curve is malformed, the script logs an error and exits,
-so the fans stay with iDRAC. Some R620s report fan warnings below about
+An install whose `/etc/default/p4-fan` has no curve lines uses the same
+defaults built into `p4-fan.sh`. Some R620s report fan warnings below about
 12-15%.
+
+Each `TEMP` must be lower than the one before it, and each `PERCENT` must be
+1-100 and no higher than the one before it. If a curve breaks these rules, the
+script logs an error and exits, so the fans stay with iDRAC.
 
 At start-up the script checks the numeric settings: `VMID` 100-999999999,
 `QUIET_FROM` and `QUIET_UNTIL` 0-23, `INTERVAL` and `CMD_TIMEOUT` 1-3600,
 `HYSTERESIS` 0-20, `DROP_DELAY` 0-3600, `SYSTEM_MAX` and `GPU_MAX` 30-120. A
-value that is not a number in range (for example a quoted value, which systemd
-passes through unchanged) logs one error, the script exits, and the fans stay
-with iDRAC.
+value that is not a number in range logs one error, the script exits, and the
+fans stay with iDRAC. The service then stays stopped (it is not restarted every
+10 seconds) until you fix the setting and run `systemctl restart p4-fan`.
 
 ## Dry run
 
@@ -158,8 +166,8 @@ Runs `p4-fan.sh` with fake `qm`, `ipmitool`, `logger`, `sleep` and
 sensor read failures, hung calls, the watchdog heartbeat and `INTERVAL`
 shortening, the GPU limit, the hot-sensor fallback, the night curve, custom or
 malformed curves from the settings, the start-up setting checks, the
-hysteresis and delay before stepping down, the fan RPM warning and the
-`--once` dry run. No R620, root or IPMI needed.
+hysteresis and delay before stepping down, the fan RPM warning, `nvidia-smi`
+errors, taking the fans back from iDRAC and the `--once` dry run. No R620, root or IPMI needed.
 
 ## Update
 

@@ -26,7 +26,8 @@ t=$(cat "$STATE/gpu" 2>/dev/null)
 from=$(cat "$STATE/gpu_after_from" 2>/dev/null || echo 0)
 if [ "$from" -gt 0 ] && [ "$n" -ge "$from" ]; then t=$(cat "$STATE/gpu_after" 2>/dev/null); fi
 [ -n "$t" ] || exit 1
-printf '{"out-data": "%s\\n"}\n' "$t"
+rc=$(cat "$STATE/guest_rc" 2>/dev/null || echo 0)
+printf '{"exitcode": %s, "exited": 1, "out-data": "%s\\n"}\n' "$rc" "$t"
 EOF
 
 cat > "$BIN/ipmitool" <<'EOF'
@@ -94,10 +95,10 @@ EOF
 
 cat > "$BIN/date" <<'EOF'
 #!/bin/bash
-# fake date: +%s reads the fake clock, +%H is always 12; else use real date
+# fake date: +%s reads the fake clock, +%H is $STATE/hour or 12; else real date
 case "$1" in
   +%s) cat "$STATE/clock" 2>/dev/null || echo 1000 ;;
-  +%H) echo 12 ;;
+  +%H) cat "$STATE/hour" 2>/dev/null || echo 12 ;;
   *) exec "$REAL_DATE" "$@" ;;
 esac
 EOF
@@ -105,7 +106,7 @@ EOF
 if ! command -v jq >/dev/null; then
   cat > "$BIN/jq" <<'EOF'
 #!/bin/bash
-sed -n 's/.*"out-data": "\([0-9]*\)\\n".*/\1/p'
+sed -n '/"exitcode": 0,/s/.*"out-data": "\(.*\)\\n".*/\1/p'
 EOF
 fi
 chmod +x "$BIN"/*
@@ -113,7 +114,7 @@ chmod +x "$BIN"/*
 FAILED=0
 
 reset() {   # fresh state: cool GPU, cool sensors, 3 loop passes, clock 1000
-  rm -f "$STATE"/*
+  rm -f "${STATE:?}"/*
   echo 1000 > "$STATE/clock"
   printf '45' > "$STATE/gpu"
   printf 'CPU Temp | 01h | ok | 45 degrees C\nExhaust Temp | 02h | ok | 38 degrees C\n' > "$STATE/sdr"
@@ -131,6 +132,7 @@ run() {   # run p4-fan.sh: quiet_from quiet_until [cmd_timeout] [watchdog_usec] 
     SYSTEM_MAX="${SYSTEM_MAX:-}" GPU_MAX="${GPU_MAX:-}" \
     DAY_CURVE="${DAY_CURVE:-}" QUIET_CURVE="${QUIET_CURVE:-}" \
     timeout 10 bash "$DIR/p4-fan.sh" >/dev/null 2>&1
+  echo $? > "$STATE/rc"
 }
 
 run_once() {   # run p4-fan.sh --once with settings from the environment
@@ -244,11 +246,11 @@ run 0 0
 check "watchdog: quiet outside systemd" [ ! -e "$STATE/notify" ]
 
 # 14. A large INTERVAL is shortened to fit the systemd watchdog.
-# 180 s watchdog, 15 s timeout: 180 - 4 * (15 + 5) - 5 = 95 s.
+# 180 s watchdog, 15 s timeout: 180 - 5 * (15 + 5) - 5 = 75 s.
 reset
 run 0 0 15 180000000 200
-check "interval clamp: logged"       grep -qx 'INTERVAL 200s is too long for the 180s watchdog; using 95s' "$STATE/journal"
-check "interval clamp: shorter sleep" [ "$(sort -u "$STATE/sleep_arg")" = "95" ]
+check "interval clamp: logged"       grep -qx 'INTERVAL 200s is too long for the 180s watchdog; using 75s' "$STATE/journal"
+check "interval clamp: shorter sleep" [ "$(sort -u "$STATE/sleep_arg")" = "75" ]
 check "interval clamp: heartbeats"    [ "$(grep -c '^WATCHDOG=1$' "$STATE/notify")" -eq 3 ]
 
 # 15. A watchdog that is too short for CMD_TIMEOUT is reported by log.
@@ -284,7 +286,8 @@ check "custom quiet curve: journal line"  grep -qx 'GPU 70C (quiet) -> fans 30%'
 # 20. A malformed curve is logged and the fans are not touched.
 reset
 DAY_CURVE='80:60,0:120' run 0 0
-check "bad curve: logged"          grep -qx 'bad DAY_CURVE or QUIET_CURVE in /etc/default/p4-fan; want TEMP:PCT steps like 80:60,68:30,0:20' "$STATE/journal"
+check "bad curve: logged"          grep -q "^bad DAY_CURVE '80:60,0:120' in /etc/default/p4-fan; want TEMP:PCT steps" "$STATE/journal"
+check "bad curve: rc 78"           grep -qx 78 "$STATE/rc"
 check "bad curve: no fan calls"    [ ! -s "$STATE/calls" ]
 
 # 21. Stepping down waits for DROP_DELAY (120 s) after hysteresis allows it.
@@ -364,7 +367,6 @@ run_once
 check "once day: output"        grep -qx 'GPU 70C, system 45C, day curve, fans 30%' "$STATE/out"
 check "once day: no raw calls"  [ "$(grep -c '^raw ' "$STATE/calls")" -eq 0 ]
 check "once day: no fan read"   [ "$(grep -c '^sdr type fan' "$STATE/calls")" -eq 0 ]
-check "once day: no status"     [ ! -e "$STATE/status" ]
 check "once day: no journal"    [ ! -e "$STATE/journal" ]
 
 # 28. --once shows the night curve during quiet hours (fake hour is 12).
@@ -397,6 +399,89 @@ reset; GPU_MAX=12 run_once
 check "once bad setting: rc 1"   grep -qx '1' "$STATE/rc"
 check "once bad setting: err"    grep -qx "p4-fan: bad GPU_MAX '12' in /etc/default/p4-fan; want a number from 30 to 120" "$STATE/err"
 check "once bad setting: no calls" [ ! -s "$STATE/calls" ]
+check "once bad setting: no journal" [ ! -e "$STATE/journal" ]
+
+# 32. Leading zeros are decimal, not octal (08 used to become 0% fans).
+reset
+DAY_CURVE='62:010,0:08' run 0 0
+check "leading zero curve: 8%"     grep -qx 'raw 0x30 0x30 0x02 0xff 0x08' "$STATE/calls"
+check "leading zero curve: logged" grep -qx 'GPU 45C (day) -> fans 8%' "$STATE/journal"
+reset; printf '70' > "$STATE/gpu"; printf '59' > "$STATE/gpu_after"; echo 2 > "$STATE/gpu_after_from"; echo 8 > "$STATE/stop_after"
+HYSTERESIS=08 run 0 0
+check "leading zero hysteresis: 30% then 25%" [ "$(cut -d' ' -f7 "$STATE/setpct_log" | tr '\n' ' ')" = "0x1e 0x19 " ]
+reset; run 0 0 08 180000000 200
+check "leading zero timeout: clamp works" grep -qx 'INTERVAL 200s is too long for the 180s watchdog; using 110s' "$STATE/journal"
+
+# 33. Curves in the wrong order, with 0% or with no steps are refused.
+for c in '0:20,62:25,80:60' '80:60,80:50,0:20' '80:20,0:60' '80:60,0:0' ','; do
+  reset
+  DAY_CURVE=$c run 0 0
+  check "bad curve $c: logged"       grep -qF "bad DAY_CURVE '$c' in" "$STATE/journal"
+  check "bad curve $c: no fan calls" [ ! -s "$STATE/calls" ]
+done
+reset; DAY_CURVE='80:60,60:30,' run 0 0
+check "trailing comma: last step used" grep -qx 'GPU 45C (day) -> fans 30%' "$STATE/journal"
+
+# 34. nvidia-smi errors are failed reads, whatever digits they contain.
+reset; echo 'Unable to determine the device handle for GPU0000:00:06.0: Unknown Error' > "$STATE/gpu"
+run_once
+check "nvidia-smi error text"        grep -q '^GPU unknown, ' "$STATE/out"
+reset; printf '45' > "$STATE/gpu"; echo 9 > "$STATE/guest_rc"
+run_once
+check "nvidia-smi exit code"         grep -q '^GPU unknown, ' "$STATE/out"
+
+# 35. Fan commands that keep failing give the fans back to iDRAC for 600 s,
+# then control is tried again (3 failures by clock 1060, next try at 1660).
+reset; echo 3 > "$STATE/fail_setpct"; echo 24 > "$STATE/stop_after"
+run 0 0
+check "setpct keeps failing: fallback"  grep -qx 'fan commands failed 3 times in a row, next try in 600s; iDRAC auto' "$STATE/journal"
+check "setpct keeps failing: auto twice" [ "$(grep -c '0x01 0x01' "$STATE/calls")" -eq 2 ]
+check "setpct keeps failing: retry time" [ "$(cut -d' ' -f1 "$STATE/setpct_log" | tr '\n' ' ')" = "1000 1030 1060 1660 " ]
+check "setpct keeps failing: recovers"  grep -qx 'GPU 45C (day) -> fans 20%' "$STATE/journal"
+
+# 36. After a limit the fans come back only 5 C below it: 84 -> 83 -> 79.
+reset; printf '84' > "$STATE/gpu"; printf '83' > "$STATE/gpu_after"; echo 2 > "$STATE/gpu_after_from"; echo 5 > "$STATE/stop_after"
+run 0 0
+check "resume gap: 83C stays with iDRAC" [ "$(grep -c '0x02 0xff' "$STATE/calls")" -eq 0 ]
+check "resume gap: logged once"          [ "$(grep -c 'iDRAC auto$' "$STATE/journal")" -eq 1 ]
+reset; printf '84' > "$STATE/gpu"; printf '79' > "$STATE/gpu_after"; echo 2 > "$STATE/gpu_after_from"
+run 0 0
+check "resume gap: 79C takes the fans"   grep -qx 'GPU 79C (day) -> fans 50%' "$STATE/journal"
+reset; printf 'CPU Temp | 01h | ok | 3.1 | 75 degrees C\n' > "$STATE/sdr"; echo 2 > "$STATE/sdr_hot_from"
+printf 'CPU Temp | 01h | ok | 3.1 | 71 degrees C\n' > "$STATE/sdr_hot"
+run 0 0
+check "resume gap: CPU 71C stays with iDRAC" [ "$(grep -c '0x02 0xff' "$STATE/calls")" -eq 0 ]
+
+# 37. A failed return to iDRAC after bad reads is retried on the next pass.
+reset; echo 1 > "$STATE/fail_auto"; echo 2 > "$STATE/gpu_fail_from"; echo 50 > "$STATE/gpu_fail_cnt"; echo 5 > "$STATE/stop_after"
+run 0 0
+check "failed auto after bad reads: retried" [ "$(grep -c '0x01 0x01' "$STATE/calls")" -eq 3 ]
+
+# 38. A GPU that cannot be read from the start is logged once.
+reset; rm -f "$STATE/gpu"; echo 10 > "$STATE/stop_after"
+run 0 0
+check "unreadable at start: logged once" [ "$(grep -cx 'cannot read GPU temp from VM 100; iDRAC auto' "$STATE/journal")" -eq 1 ]
+check "unreadable at start: no manual"   [ "$(grep -c '0x01 0x00' "$STATE/calls")" -eq 0 ]
+
+# 39. An unchanged speed is sent again after 300 s, manual mode first.
+reset; echo 12 > "$STATE/stop_after"
+run 0 0
+check "refresh: sent at 0 and 300 s" [ "$(cut -d' ' -f1 "$STATE/setpct_log" | tr '\n' ' ')" = "1000 1300 " ]
+check "refresh: manual mode too"     [ "$(grep -c '0x01 0x00' "$STATE/calls")" -eq 2 ]
+check "refresh: logged once"         [ "$(grep -c 'fans 20%' "$STATE/journal")" -eq 1 ]
+
+# 40. The default night window (20:00-07:00) crosses midnight.
+for h in 19:day 20:quiet 23:quiet 00:quiet 06:quiet 07:day 08:day; do
+  reset; echo "${h%:*}" > "$STATE/hour"
+  run_once
+  check "night window: ${h%:*}h is ${h#*:}" grep -q ", ${h#*:} curve, " "$STATE/out"
+done
+
+# 41. --once trims and unquotes the settings file like systemd does.
+reset; printf '70' > "$STATE/gpu"
+printf '# note\n  GPU_MAX="90"  \nDAY_CURVE= '"'"'70:33,0:17'"'"'\r\n' > "$STATE/settings"
+run_once
+check "once settings: quotes and spaces" grep -qx 'GPU 70C, system 45C, day curve, fans 33%' "$STATE/out"
 
 if [ "$FAILED" -eq 0 ]; then
   echo "All tests passed."

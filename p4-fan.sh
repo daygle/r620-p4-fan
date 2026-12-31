@@ -7,7 +7,8 @@
 #   - Fans step up at once and step down only after HYSTERESIS degrees below
 #     the step and DROP_DELAY seconds of wanting the lower speed.
 #   - Checks the numeric settings and the curves at start-up; a bad value logs
-#     one error and exits before the fans are touched.
+#     one error and exits before the fans are touched. Exit status 78 tells
+#     p4-fan.service not to restart it.
 #   - After a fan change, reads the fan RPMs and logs a warning if a fan still
 #     reads 0 RPM.
 #   - With --once, prints the readings, the active curve and the fan percent
@@ -15,7 +16,11 @@
 #   - Hands the fans back to iDRAC automatic (set iDRAC to Maximum performance
 #     + Low Offset as the fallback) when it cannot read the GPU or the system
 #     sensors 3 times in a row, when a CPU/exhaust sensor reaches SYSTEM_MAX,
-#     when the GPU reaches GPU_MAX, or when it stops.
+#     when the GPU reaches GPU_MAX, when the fan commands fail 3 times in a row,
+#     or when it stops. After a temperature limit it takes the fans again only
+#     once both readings are RESUME_GAP degrees below their limits.
+#   - Sends the fan speed again every REFRESH seconds, in case iDRAC took the
+#     fans back by itself (an iDRAC reset, for example).
 #   - Kills a hung qm or ipmitool call after CMD_TIMEOUT seconds, so the loop
 #     cannot freeze with the fans at the last manual speed, and pings the
 #     systemd watchdog every pass (the service restarts if the loop stalls).
@@ -28,13 +33,18 @@ case "${1:-}" in
   *) echo "usage: $0 [--once]" >&2; exit 2 ;;
 esac
 
-load_env() {   # read KEY=VALUE lines like systemd's EnvironmentFile, value verbatim
+load_env() {   # read KEY=VALUE lines like systemd's EnvironmentFile: trim, unquote
   local file=$1 line key val
   [ -f "$file" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
+    line=${line#"${line%%[![:space:]]*}"}; line=${line%"${line##*[![:space:]]}"}
     case $line in ''|'#'*|';'*) continue ;; esac
     key=${line%%=*}; val=${line#*=}
     [ "$key" != "$line" ] || continue
+    val=${val#"${val%%[![:space:]]*}"}
+    if [[ $val =~ ^\"(.*)\"$ || $val =~ ^\'(.*)\'$ ]]; then
+      val=${BASH_REMATCH[1]}
+    fi
     case $key in
       VMID|QUIET_FROM|QUIET_UNTIL|DAY_CURVE|QUIET_CURVE|HYSTERESIS|DROP_DELAY|SYSTEM_MAX|GPU_MAX|INTERVAL|CMD_TIMEOUT)
         printf -v "$key" '%s' "$val" ;;
@@ -61,6 +71,11 @@ QUIET_CURVE=${QUIET_CURVE:-"82:40,78:35,74:30,68:25,62:20,0:15"}
 HYSTERESIS=${HYSTERESIS:-2}      # degrees below a step before the fans step down
 DROP_DELAY=${DROP_DELAY:-120}   # seconds at a lower step before the fans step down
 
+# Fixed limits, not settings.
+RESUME_GAP=5      # degrees below SYSTEM_MAX and GPU_MAX before taking the fans again
+REFRESH=300       # seconds before an unchanged fan speed is sent again
+CONTROL_HOLD=600  # seconds iDRAC keeps the fans after repeated fan command failures
+
 auto() {   # return the fans to iDRAC automatic control; log a failure
   local err
   if ! err=$(timeout -k 5 "$CMD_TIMEOUT" ipmitool raw 0x30 0x30 0x01 0x01 2>&1); then
@@ -73,6 +88,7 @@ manual() {
     || { logger -t p4-fan "cannot switch to manual fan control"; return 1; }
 }
 setpct() {
+  [ "${1:-0}" -ge 1 ] || { logger -t p4-fan "refusing to set fans to '$1'%"; return 1; }
   timeout -k 5 "$CMD_TIMEOUT" ipmitool raw 0x30 0x30 0x02 0xff "$(printf '0x%02x' "$1")" >/dev/null \
     || { logger -t p4-fan "cannot set fans to $1%"; return 1; }
 }
@@ -85,11 +101,14 @@ heartbeat() {   # ping the systemd watchdog; nothing to do outside systemd
 
 gpu_temp() {   # print the GPU temp (0-120 C), or nothing on a bad read
   local t
+  # Only a line that is just a number counts: nvidia-smi prints some errors to
+  # stdout, and their PCI addresses must not be read as a temperature.
   # qm has its own 10 s guest-command limit; CMD_TIMEOUT kills a hung qm itself.
   t=$(timeout -k 5 "$CMD_TIMEOUT" qm guest exec "$VMID" --timeout 10 -- \
     nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null \
-    | jq -r '."out-data" // empty' 2>/dev/null | head -n1 | tr -dc '0-9')
-  if [ -n "$t" ] && [ "$t" -le 120 ]; then echo "$t"; fi
+    | jq -r 'select((.exitcode // 0) == 0) | ."out-data" // empty' 2>/dev/null \
+    | head -n1 | tr -d ' \t\r')
+  if [[ $t =~ ^[0-9]{1,3}$ ]] && [ "$t" -le 120 ]; then echo $((10#$t)); fi
 }
 
 system_temp() {   # hottest IPMI temperature sensor (inlet, exhaust, CPUs)
@@ -117,15 +136,6 @@ is_quiet() {
   fi
 }
 
-valid_curve() {   # true when the "TEMP:PCT,..." steps have digits and PCT 0-100
-  local pair
-  [ -n "$1" ] || return 1
-  for pair in ${1//,/ }; do
-    [[ $pair =~ ^[0-9]+:[0-9]+$ ]] || return 1
-    [ "${pair#*:}" -le 100 ] || return 1
-  done
-}
-
 fan_curve() {   # fan_curve "TEMP:PCT,..." GPU_C -> fan %
   local steps=$1 t=$2 pair pct
   steps=${steps//,/ }
@@ -137,20 +147,41 @@ fan_curve() {   # fan_curve "TEMP:PCT,..." GPU_C -> fan %
   echo "$pct"
 }
 
-check_number() {   # name value min max: log one error and exit on a bad setting
-  local name=$1 v=$2 lo=$3 hi=$4
-  case $v in
-    ''|*[!0-9]*) ;;
-    *) [ "$v" -ge "$lo" ] && [ "$v" -le "$hi" ] && return 0 ;;
-  esac
-  local msg="bad $name '$v' in /etc/default/p4-fan; want a number from $lo to $hi"
+bad_setting() {   # name value wanted: report one error and exit
+  local msg="bad $1 '$2' in /etc/default/p4-fan; want $3"
+  if [ -n "$once" ]; then echo "p4-fan: $msg" >&2; exit 1; fi
   logger -t p4-fan "$msg"
-  if [ -n "$once" ]; then echo "p4-fan: $msg" >&2; fi
-  exit 1
+  exit 78   # RestartPreventExitStatus in p4-fan.service
 }
 
-# A typo or a quoted value (systemd keeps quotes, bash drops them) stops here
-# before the fans are touched, so iDRAC stays in control.
+# Both checks store the value back without leading zeros: bash arithmetic and
+# printf read 010 as octal 8, and 08 as an error that became 0% fans.
+check_number() {   # name value min max
+  local name=$1 v=$2 lo=$3 hi=$4
+  if [[ $v =~ ^[0-9]{1,9}$ ]] && [ "$v" -ge "$lo" ] && [ "$v" -le "$hi" ]; then
+    printf -v "$name" '%d' "$((10#$v))"
+  else
+    bad_setting "$name" "$v" "a number from $lo to $hi"
+  fi
+}
+
+check_curve() {   # name value: TEMP must fall and PCT must not rise at each step
+  local name=$1 v=$2 pair temp pct prev_temp=1000 prev_pct=100 out=""
+  local want="TEMP:PCT steps, highest TEMP first, PCT 1-100 and never higher at a lower TEMP, like 80:60,68:30,0:20"
+  for pair in ${v//,/ }; do
+    [[ $pair =~ ^([0-9]{1,3}):([0-9]{1,3})$ ]] || bad_setting "$name" "$v" "$want"
+    temp=$((10#${BASH_REMATCH[1]})); pct=$((10#${BASH_REMATCH[2]}))
+    if [ "$temp" -ge "$prev_temp" ] || [ "$pct" -gt "$prev_pct" ] || [ "$pct" -lt 1 ]; then
+      bad_setting "$name" "$v" "$want"
+    fi
+    out+="${out:+,}$temp:$pct"
+    prev_temp=$temp; prev_pct=$pct
+  done
+  [ -n "$out" ] || bad_setting "$name" "$v" "$want"
+  printf -v "$name" '%s' "$out"
+}
+
+# A typo stops here before the fans are touched, so iDRAC stays in control.
 check_number VMID        "$VMID"        100 999999999
 check_number QUIET_FROM  "$QUIET_FROM"  0   23
 check_number QUIET_UNTIL "$QUIET_UNTIL" 0   23
@@ -160,20 +191,16 @@ check_number HYSTERESIS  "$HYSTERESIS"  0   20
 check_number DROP_DELAY  "$DROP_DELAY"  0   3600
 check_number SYSTEM_MAX  "$SYSTEM_MAX"  30  120
 check_number GPU_MAX     "$GPU_MAX"     30  120
-
-if ! valid_curve "$DAY_CURVE" || ! valid_curve "$QUIET_CURVE"; then
-  msg="bad DAY_CURVE or QUIET_CURVE in /etc/default/p4-fan; want TEMP:PCT steps like 80:60,68:30,0:20"
-  logger -t p4-fan "$msg"
-  if [ -n "$once" ]; then echo "p4-fan: $msg" >&2; fi
-  exit 1
-fi
+check_curve  DAY_CURVE   "$DAY_CURVE"
+check_curve  QUIET_CURVE "$QUIET_CURVE"
 
 # The watchdog is pinged once per pass. A pass takes at most INTERVAL plus
-# four calls that hang until they are killed (GPU temp, sensors, manual mode,
-# fan percent). Shorten INTERVAL if that could outlast the systemd watchdog.
+# five calls that hang until they are killed (GPU temp, sensors, manual mode,
+# fan percent, then fan RPMs or iDRAC auto). Shorten INTERVAL if that could
+# outlast the systemd watchdog.
 if [ -n "${WATCHDOG_USEC:-}" ]; then
   wd=$((WATCHDOG_USEC / 1000000))
-  max=$((wd - 4 * (CMD_TIMEOUT + 5) - 5))
+  max=$((wd - 5 * (CMD_TIMEOUT + 5) - 5))
   if [ "$INTERVAL" -gt "$max" ]; then
     if [ "$max" -ge 1 ]; then
       logger -t p4-fan "INTERVAL ${INTERVAL}s is too long for the ${wd}s watchdog; using ${max}s"
@@ -203,60 +230,87 @@ if [ -n "$once" ]; then   # dry run: print the choice, touch no fan
   exit 0
 fi
 
+hand_back() {   # kind reason: return the fans to iDRAC, retried on every pass
+  # Log when the fans change hands, on each retry, and when the kind of reason
+  # changes; not on every pass while iDRAC already has the fans.
+  if [ "$mode" != auto ] || [ "$1" != "$kind" ]; then
+    logger -t p4-fan "$2; iDRAC auto"
+  fi
+  kind=$1; last=""; down_since=""
+  if [ "$mode" != auto ] && auto; then mode=auto; fi
+}
+
 trap 'exit 0' INT TERM
 trap 'auto' EXIT
-fails=0; last=""; mode=auto; down_since=""
+mode=auto        # auto: iDRAC has the fans; manual: this script has, or may have
+kind=""          # why iDRAC has the fans (see hand_back)
+last=""          # fan percent last set
+sent=0           # when it was last sent
+down_since=""    # when a lower speed was first wanted
+fails=0          # failed reads in a row
+control_fails=0  # failed fan commands in a row
+hold_until=0     # iDRAC keeps the fans until then after failed fan commands
+hot=""           # set at a temperature limit, until RESUME_GAP below it
 logger -t p4-fan "started (VM $VMID, quiet ${QUIET_FROM}:00-${QUIET_UNTIL}:00)"
 while true; do
   heartbeat
-  t=$(gpu_temp); s=$(system_temp)
+  t=$(gpu_temp); s=$(system_temp); now=$(date +%s)
   if [ -z "$t" ] || [ -z "$s" ]; then
     fails=$((fails + 1))
-    if [ "$fails" -ge 3 ] && [ "$mode" != auto ]; then
+    if [ "$fails" -ge 3 ]; then
       if [ -z "$t" ]; then
-        logger -t p4-fan "cannot read GPU temp from VM $VMID; iDRAC auto"
+        hand_back gpu-read "cannot read GPU temp from VM $VMID"
       else
-        logger -t p4-fan "cannot read system temperature sensors; iDRAC auto"
+        hand_back system-read "cannot read system temperature sensors"
       fi
-      if auto; then mode=auto; last=""; fi
-      fails=0
     fi
   else
     fails=0
-    why=""
-    if [ "$s" -ge "$SYSTEM_MAX" ]; then
-      why="system sensor ${s}C >= ${SYSTEM_MAX}C"
-    elif [ "$t" -ge "$GPU_MAX" ]; then
-      why="GPU ${t}C >= ${GPU_MAX}C"
+    if [ "$s" -le $((SYSTEM_MAX - RESUME_GAP)) ] && [ "$t" -le $((GPU_MAX - RESUME_GAP)) ]; then
+      hot=""
     fi
-    if [ -n "$why" ]; then
-      if [ "$mode" != auto ]; then
-        logger -t p4-fan "$why; iDRAC auto"
-        if auto; then mode=auto; last=""; fi
-      fi
+    if [ "$s" -ge "$SYSTEM_MAX" ]; then
+      hot=1; hand_back system-hot "system sensor ${s}C >= ${SYSTEM_MAX}C"
+    elif [ "$t" -ge "$GPU_MAX" ]; then
+      hot=1; hand_back gpu-hot "GPU ${t}C >= ${GPU_MAX}C"
+    elif [ -n "$hot" ]; then
+      hand_back "$kind" "GPU ${t}C, system ${s}C, still within ${RESUME_GAP}C of a limit"
+    elif [ "$now" -lt "$hold_until" ]; then
+      hand_back control "fan commands failed"
     else
-      if [ "$mode" != manual ] && manual; then mode=manual; last=""; down_since=""; fi
-      if [ "$mode" = manual ]; then
-        if is_quiet; then steps=$QUIET_CURVE; which=quiet; else steps=$DAY_CURVE; which=day; fi
-        pct=$(fan_curve "$steps" "$t")
-        target=$pct
-        if [ -n "$last" ] && [ "$pct" -lt "$last" ]; then
-          # Step down only when the GPU is HYSTERESIS degrees below the step
-          # and the lower speed has been wanted for DROP_DELAY seconds.
-          target=$(fan_curve "$steps" $((t + HYSTERESIS)))
-          if [ "$target" -ge "$last" ]; then
-            target=$last; down_since=""
-          else
-            [ -n "$down_since" ] || down_since=$(date +%s)
-            if [ $(( $(date +%s) - down_since )) -lt "$DROP_DELAY" ]; then target=$last; fi
+      if is_quiet; then steps=$QUIET_CURVE; which=quiet; else steps=$DAY_CURVE; which=day; fi
+      pct=$(fan_curve "$steps" "$t")
+      target=$pct
+      if [ -n "$last" ] && [ "$pct" -lt "$last" ]; then
+        # Step down only when the GPU is HYSTERESIS degrees below the step
+        # and the lower speed has been wanted for DROP_DELAY seconds.
+        target=$(fan_curve "$steps" $((t + HYSTERESIS)))
+        if [ "$target" -ge "$last" ]; then
+          target=$last; down_since=""
+        else
+          [ -n "$down_since" ] || down_since=$now
+          if [ $((now - down_since)) -lt "$DROP_DELAY" ]; then target=$last; fi
+        fi
+      else
+        down_since=""
+      fi
+      if [ "$target" != "$last" ] || [ $((now - sent)) -ge "$REFRESH" ]; then
+        # A failed command may still have reached the BMC, so from here on the
+        # fans count as ours until iDRAC auto succeeds.
+        mode=manual; kind=""
+        if manual && setpct "$target"; then
+          control_fails=0; sent=$now
+          if [ "$target" != "$last" ]; then
+            last=$target; down_since=""
+            logger -t p4-fan "GPU ${t}C (${which}) -> fans ${target}%"
+            check_fans
           fi
         else
-          down_since=""
-        fi
-        if [ "$target" != "$last" ] && setpct "$target"; then
-          last=$target; down_since=""
-          logger -t p4-fan "GPU ${t}C (${which}) -> fans ${target}%"
-          check_fans
+          control_fails=$((control_fails + 1))
+          if [ "$control_fails" -ge 3 ]; then
+            control_fails=0; hold_until=$((now + CONTROL_HOLD))
+            hand_back control "fan commands failed 3 times in a row, next try in ${CONTROL_HOLD}s"
+          fi
         fi
       fi
     fi
