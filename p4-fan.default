@@ -18,6 +18,11 @@ CONTROL=target
 DAY_TARGET=65
 QUIET_TARGET=75
 
+# Temperature (C) to hold the hottest IPMI sensor (CPUs, exhaust) at, day and
+# night, with CONTROL=target. The fans run at the higher of the speeds that the
+# GPU and this sensor need. Must be more than 5 below SYSTEM_MAX.
+SYSTEM_TARGET=60
+
 # Lowest and highest fan percent with CONTROL=target. Some R620s report fan
 # warnings below about 12-15%.
 FAN_MIN=15

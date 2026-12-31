@@ -32,13 +32,25 @@ at night** (`DAY_TARGET` / `QUIET_TARGET`). A higher target is quieter.
   slow down by at most 4% a minute, and changes under 2% (4% within 1 °C of the
   target) are skipped, so the speed does not hunt up and down.
 
+The hottest IPMI sensor (CPUs, exhaust) has a target too: **60 °C**, day and
+night (`SYSTEM_TARGET`). The script works out a speed for the GPU and one for
+that sensor and uses the higher one, so a busy CPU speeds the fans up before it
+reaches `SYSTEM_MAX`. Its temperature is averaged over about 4 checks, so short
+CPU spikes do not make the fans jump. When the sensor sets the speed, the
+journal line starts with `system`:
+
+```text
+system 63C (target 60C), GPU 45C (quiet) -> fans 24%
+```
+
 A load that needs more air than the night curve gives runs cooler but louder
 than with the curve. Raise `QUIET_TARGET` (78 at most by default) to trade
 warmth for quiet.
 
 ### Fixed curves
 
-With `CONTROL=curve` the fans follow fixed steps instead. Default curves
+With `CONTROL=curve` the fans follow fixed steps instead, from the GPU
+temperature alone. Default curves
 (`DAY_CURVE` / `QUIET_CURVE` in `/etc/default/p4-fan`):
 
 | GPU °C | Day fans | Night fans |
@@ -131,6 +143,7 @@ Edit `/etc/default/p4-fan`, then `systemctl restart p4-fan`. Write one
 | `QUIET_FROM` / `QUIET_UNTIL` | `20` / `7` | Night curve hours, host local time (`timedatectl`) |
 | `CONTROL` | `target` | `target` holds a temperature, `curve` uses fixed steps |
 | `DAY_TARGET` / `QUIET_TARGET` | `65` / `75` | GPU temperature to hold by day / at night |
+| `SYSTEM_TARGET` | `60` | Temperature to hold the hottest CPU/exhaust sensor at (`CONTROL=target`) |
 | `FAN_MIN` / `FAN_MAX` | `15` / `60` | Lowest and highest fan percent with `CONTROL=target` |
 | `DAY_CURVE` | `80:60,76:50,72:40,68:30,62:25,0:20` | Day fan curve: `TEMP:PCT` steps, highest first |
 | `QUIET_CURVE` | `82:40,78:35,74:30,68:25,62:20,0:15` | Night fan curve: `TEMP:PCT` steps, highest first |
@@ -161,7 +174,8 @@ At start-up the script checks the numeric settings: `VMID` 100-999999999,
 `QUIET_FROM` and `QUIET_UNTIL` 0-23, `INTERVAL` and `CMD_TIMEOUT` 1-3600,
 `HYSTERESIS` 0-20, `DROP_DELAY` 0-3600, `SYSTEM_MAX` and `GPU_MAX` 30-120. With
 `CONTROL=target` it also checks `FAN_MIN` and `FAN_MAX` (1-100, lowest first)
-and the targets (25 or more, and more than 5 below `GPU_MAX`). A
+and the targets (25 or more, and more than 5 below `GPU_MAX`, or below
+`SYSTEM_MAX` for `SYSTEM_TARGET`). A
 value that is not a number in range logs one error, the script exits, and the
 fans stay with iDRAC. The service then stays stopped (it is not restarted every
 10 seconds) until you fix the setting and run `systemctl restart p4-fan`.
@@ -170,7 +184,7 @@ fans stay with iDRAC. The service then stays stopped (it is not restarted every
 
 ```bash
 /opt/r620-p4-fan/p4-fan.sh --once
-# GPU 70C, system 45C, day target 65C, fans start at 35%
+# GPU 70C, system 45C, day target 65C, system target 60C, fans start at 35%
 ```
 
 Run as root on the Proxmox host. It reads the temperatures once, prints the
@@ -195,7 +209,7 @@ shortening, the GPU limit, the hot-sensor fallback, the night curve, custom or
 malformed curves from the settings, the start-up setting checks, the
 hysteresis and delay before stepping down, the fan RPM warning, `nvidia-smi`
 errors, taking the fans back from iDRAC, the `--once` dry run, and holding the
-target temperature of a simulated card. No R620, root or IPMI needed.
+target temperatures of a simulated card and CPU. No R620, root or IPMI needed.
 
 ## Update
 
