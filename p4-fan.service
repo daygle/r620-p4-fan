@@ -8,6 +8,8 @@ ExecStart=/opt/r620-p4-fan/p4-fan.sh
 ExecStopPost=/usr/bin/ipmitool raw 0x30 0x30 0x01 0x01
 Restart=always
 RestartSec=10
+# 78: a bad value in /etc/default/p4-fan. Restarting cannot fix it.
+RestartPreventExitStatus=78
 # p4-fan.sh pings the watchdog every pass. If the loop stalls, systemd stops
 # the service and ExecStopPost returns the fans to iDRAC.
 NotifyAccess=all

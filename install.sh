@@ -42,16 +42,20 @@ ipmitool sdr type temperature | grep -i 'degrees' || true
 
 say "Checking the guest agent option on VM $VMID"
 cfg=$(qm config "$VMID" 2>/dev/null) || fail "VM $VMID not found (check VMID in /etc/default/p4-fan)"
-if ! printf '%s\n' "$cfg" | grep -qE '^agent: (1|.*enabled=1)'; then
-  qm set "$VMID" --agent enabled=1 >/dev/null
+agent=$(sed -n 's/^agent: *//p' <<< "$cfg")
+if ! [[ ",$agent," =~ ,(enabled=)?1, ]]; then
+  # Keep the other agent options (type, fstrim_cloned_disks, ...).
+  opts=$(tr ',' '\n' <<< "$agent" | sed -E '/^$/d; /^[^=]*$/d; /^enabled=/d' | paste -sd, -)
+  qm set "$VMID" --agent "enabled=1${opts:+,$opts}" >/dev/null
   fail "agent was just enabled: shut VM $VMID down fully, start it again, then re-run this script"
 fi
 
-say "Reading the GPU temperature from VM $VMID"
-t=$(qm guest exec "$VMID" --timeout 10 -- nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null \
-    | jq -r '."out-data" // empty' | head -n1 | tr -dc '0-9' || true)
-[ -n "$t" ] || fail "could not read the GPU temp. In VM $VMID run: apt install qemu-guest-agent && systemctl enable --now qemu-guest-agent"
-echo "GPU is ${t}C"
+say "Checking the settings and reading the GPU temperature from VM $VMID"
+dry=$(bash ./p4-fan.sh --once) || fail "fix /etc/default/p4-fan, then re-run this script"
+case $dry in
+  "GPU unknown"*) fail "could not read the GPU temp. In VM $VMID run: apt install qemu-guest-agent && systemctl enable --now qemu-guest-agent (and check that nvidia-smi works there)" ;;
+esac
+echo "$dry"
 
 say "Installing the service (runs $INSTALL_DIR/p4-fan.sh)"
 chmod 755 p4-fan.sh
@@ -64,4 +68,5 @@ systemctl restart p4-fan
 sleep 5
 systemctl --no-pager --lines=0 status p4-fan || true
 journalctl -t p4-fan -n 5 --no-pager || true
+systemctl is-active --quiet p4-fan || fail "p4-fan is not running; iDRAC controls the fans. See the log above"
 say "Done. Watch it with: journalctl -t p4-fan -f   Undo with: $INSTALL_DIR/uninstall.sh"
