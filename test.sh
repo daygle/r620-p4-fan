@@ -82,7 +82,6 @@ cat > "$BIN/sleep" <<'EOF'
 # and stop after stop_after
 echo "$*" >> "$STATE/sleep_arg"
 echo $(( $(cat "$STATE/clock" 2>/dev/null || echo 1000) + $* )) > "$STATE/clock"
-cp "$STATUS_FILE" "$STATE/status_during" 2>/dev/null
 n=$(cat "$STATE/sleeps" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/sleeps"
 if [ "$n" -ge "$(cat "$STATE/stop_after" 2>/dev/null || echo 1)" ]; then kill -TERM "$PPID"; fi
 EOF
@@ -125,26 +124,23 @@ reset() {   # fresh state: cool GPU, cool sensors, 3 loop passes, clock 1000
 hot() { printf 'CPU Temp | 01h | ok | 80 degrees C\n' > "$STATE/sdr_hot"; }
 
 run() {   # run p4-fan.sh: quiet_from quiet_until [cmd_timeout] [watchdog_usec] [interval]
-  local status=${STATUS_FILE:-$STATE/status}
   PATH="$BIN:$PATH" VMID="${VMID:-100}" \
     QUIET_FROM="$1" QUIET_UNTIL="$2" \
     CMD_TIMEOUT="${3:-15}" WATCHDOG_USEC="${4:-}" INTERVAL="${5:-30}" \
     HYSTERESIS="${HYSTERESIS:-}" DROP_DELAY="${DROP_DELAY:-}" \
     SYSTEM_MAX="${SYSTEM_MAX:-}" GPU_MAX="${GPU_MAX:-}" \
     DAY_CURVE="${DAY_CURVE:-}" QUIET_CURVE="${QUIET_CURVE:-}" \
-    STATUS_FILE="$status" \
     timeout 10 bash "$DIR/p4-fan.sh" >/dev/null 2>&1
 }
 
 run_once() {   # run p4-fan.sh --once with settings from the environment
-  local status=${STATUS_FILE:-$STATE/status}
   PATH="$BIN:$PATH" VMID="${VMID:-100}" \
     QUIET_FROM="${QUIET_FROM:-20}" QUIET_UNTIL="${QUIET_UNTIL:-7}" \
     CMD_TIMEOUT=15 WATCHDOG_USEC="" INTERVAL=30 \
     HYSTERESIS="${HYSTERESIS:-}" DROP_DELAY="${DROP_DELAY:-}" \
     SYSTEM_MAX="${SYSTEM_MAX:-}" GPU_MAX="${GPU_MAX:-}" \
     DAY_CURVE="${DAY_CURVE:-}" QUIET_CURVE="${QUIET_CURVE:-}" \
-    STATUS_FILE="$status" SETTINGS_FILE="${SETTINGS_FILE:-$STATE/settings}" \
+    SETTINGS_FILE="${SETTINGS_FILE:-$STATE/settings}" \
     timeout 10 bash "$DIR/p4-fan.sh" --once > "$STATE/out" 2> "$STATE/err"
   echo $? > "$STATE/rc"
 }
@@ -248,11 +244,11 @@ run 0 0
 check "watchdog: quiet outside systemd" [ ! -e "$STATE/notify" ]
 
 # 14. A large INTERVAL is shortened to fit the systemd watchdog.
-# 180 s watchdog, 15 s timeout: 180 - 5 * (15 + 5) - 5 = 75 s.
+# 180 s watchdog, 15 s timeout: 180 - 4 * (15 + 5) - 5 = 95 s.
 reset
 run 0 0 15 180000000 200
-check "interval clamp: logged"       grep -qx 'INTERVAL 200s is too long for the 180s watchdog; using 75s' "$STATE/journal"
-check "interval clamp: shorter sleep" [ "$(sort -u "$STATE/sleep_arg")" = "75" ]
+check "interval clamp: logged"       grep -qx 'INTERVAL 200s is too long for the 180s watchdog; using 95s' "$STATE/journal"
+check "interval clamp: shorter sleep" [ "$(sort -u "$STATE/sleep_arg")" = "95" ]
 check "interval clamp: heartbeats"    [ "$(grep -c '^WATCHDOG=1$' "$STATE/notify")" -eq 3 ]
 
 # 15. A watchdog that is too short for CMD_TIMEOUT is reported by log.
@@ -347,43 +343,14 @@ check "bad SYSTEM_MAX: logged"     grep -qx "bad SYSTEM_MAX '75C' in /etc/defaul
 reset; GPU_MAX=12 run 0 0
 check "bad GPU_MAX: logged"        grep -qx "bad GPU_MAX '12' in /etc/default/p4-fan; want a number from 30 to 120" "$STATE/journal"
 
-# 25. The status file shows temps, fan percent and p4-fan in control.
+# 25. Fan RPMs are read after a fan change, with no warning when all spin.
 reset
 run 0 0
-check "status: gpu temp"           grep -qx 'p4_fan_gpu_temp_c 45' "$STATE/status_during"
-check "status: system temp"        grep -qx 'p4_fan_system_temp_c 45' "$STATE/status_during"
-check "status: fan percent"        grep -qx 'p4_fan_speed_percent 20' "$STATE/status_during"
-check "status: p4-fan in control"  grep -qx 'p4_fan_control 1' "$STATE/status_during"
-check "status exit: iDRAC control" grep -qx 'p4_fan_control 0' "$STATE/status"
-check "status exit: speed dropped" [ "$(grep -c '^p4_fan_speed_percent ' "$STATE/status")" -eq 0 ]
-
-# 26. A fallback to iDRAC shows control 0 and no fan percent.
-reset; hot; echo 2 > "$STATE/sdr_hot_from"; echo 4 > "$STATE/stop_after"
-run 0 0
-check "status fallback: iDRAC"     grep -qx 'p4_fan_control 0' "$STATE/status_during"
-check "status fallback: no speed"  [ "$(grep -c '^p4_fan_speed_percent ' "$STATE/status_during")" -eq 0 ]
-check "status fallback: hot sensor" grep -qx 'p4_fan_system_temp_c 80' "$STATE/status_during"
-
-# 27. A failed GPU read leaves the GPU temperature out of the status file.
-reset; echo 2 > "$STATE/gpu_fail_from"; echo 2 > "$STATE/gpu_fail_cnt"
-run 0 0
-check "status no gpu: gpu omitted"  [ "$(grep -c '^p4_fan_gpu_temp_c ' "$STATE/status_during")" -eq 0 ]
-check "status no gpu: system temp"  grep -qx 'p4_fan_system_temp_c 45' "$STATE/status_during"
-check "status no gpu: still control" grep -qx 'p4_fan_control 1' "$STATE/status_during"
-
-# 28. An unwritable status file is logged once and the script keeps going.
-reset
-STATUS_FILE="$STATE/no/such/dir/status" run 0 0
-check "status write fails: logged once" [ "$(grep -c '^cannot write status file ' "$STATE/journal")" -eq 1 ]
-check "status write fails: fans set"    grep -qx 'GPU 45C (day) -> fans 20%' "$STATE/journal"
-
-# 29. Fan RPMs are read on every pass, with no warning when all spin.
-reset
-run 0 0
-check "fans: rpm read every pass"    [ "$(grep -c '^sdr type fan' "$STATE/calls")" -eq 3 ]
+check "fans: rpm read after change"  grep -qx 'sdr type fan' "$STATE/calls"
+check "fans: rpm read once"          [ "$(grep -c '^sdr type fan' "$STATE/calls")" -eq 1 ]
 check "fans: no warning"             [ "$(grep -c '^warning: ' "$STATE/journal")" -eq 0 ]
 
-# 30. A fan that still reads 0 RPM logs one warning with its name.
+# 26. A fan that still reads 0 RPM logs one warning with its name.
 reset
 printf 'Fan1A RPM | 30h | ok | 12.1 | 4800 RPM\nFan3A RPM | 32h | ok | 12.1 | 0 RPM\nFan4A RPM | 33h | ok | 12.1 | 0.00 RPM\nFan6 RPM | 36h | ns | 12.1 | No Reading\n' > "$STATE/fans"
 run 0 0
@@ -391,7 +358,7 @@ check "fans: 0 RPM warning"         grep -qx 'warning: fans still at 0 RPM after
 check "fans: warning once"          [ "$(grep -c '^warning: fans still at 0 RPM' "$STATE/journal")" -eq 1 ]
 check "fans: change still logged"   grep -qx 'GPU 45C (day) -> fans 20%' "$STATE/journal"
 
-# 31. --once prints the day curve choice and sends no fan command.
+# 27. --once prints the day curve choice and sends no fan command.
 reset; printf '70' > "$STATE/gpu"
 run_once
 check "once day: output"        grep -qx 'GPU 70C, system 45C, day curve, fans 30%' "$STATE/out"
@@ -400,12 +367,12 @@ check "once day: no fan read"   [ "$(grep -c '^sdr type fan' "$STATE/calls")" -e
 check "once day: no status"     [ ! -e "$STATE/status" ]
 check "once day: no journal"    [ ! -e "$STATE/journal" ]
 
-# 32. --once shows the night curve during quiet hours (fake hour is 12).
+# 28. --once shows the night curve during quiet hours (fake hour is 12).
 reset; printf '70' > "$STATE/gpu"
 QUIET_FROM=0 QUIET_UNTIL=23 run_once
 check "once quiet: output"      grep -qx 'GPU 70C, system 45C, quiet curve, fans 25%' "$STATE/out"
 
-# 33. --once shows the iDRAC fallbacks and missing readings.
+# 29. --once shows the iDRAC fallbacks and missing readings.
 reset; printf '85' > "$STATE/gpu"
 run_once
 check "once gpu limit"          grep -qx 'GPU 85C, system 45C, iDRAC auto (GPU 85C >= 84C)' "$STATE/out"
@@ -419,51 +386,17 @@ reset; : > "$STATE/sdr"
 run_once
 check "once no sensors"         grep -qx 'GPU 45C, system unknown, no fan percent (cannot read system sensors)' "$STATE/out"
 
-# 34. --once reads the settings file like systemd does.
+# 30. --once reads the settings file like systemd does.
 reset; printf '70' > "$STATE/gpu"
 printf 'GPU_MAX=90\nDAY_CURVE=70:33,0:17\n' > "$STATE/settings"
 run_once
 check "once settings: file used" grep -qx 'GPU 70C, system 45C, day curve, fans 33%' "$STATE/out"
 
-# 35. --once with a bad setting exits 1 and prints the error to stderr.
+# 31. --once with a bad setting exits 1 and prints the error to stderr.
 reset; GPU_MAX=12 run_once
 check "once bad setting: rc 1"   grep -qx '1' "$STATE/rc"
 check "once bad setting: err"    grep -qx "p4-fan: bad GPU_MAX '12' in /etc/default/p4-fan; want a number from 30 to 120" "$STATE/err"
 check "once bad setting: no calls" [ ! -s "$STATE/calls" ]
-
-# 36. The status file counts the fans that read 0 RPM.
-reset
-printf 'Fan1A RPM | 30h | ok | 12.1 | 4800 RPM\nFan3A RPM | 32h | ok | 12.1 | 0 RPM\nFan4A RPM | 33h | ok | 12.1 | 0.00 RPM\nFan6 RPM | 36h | ns | 12.1 | No Reading\n' > "$STATE/fans"
-run 0 0
-check "status fans: 2 zero in run"  grep -qx 'p4_fan_zero_rpm_fans 2' "$STATE/status_during"
-check "status fans: 2 zero on exit" grep -qx 'p4_fan_zero_rpm_fans 2' "$STATE/status"
-
-# 37. The status file shows 0 when every fan spins.
-reset
-run 0 0
-check "status fans: none zero"      grep -qx 'p4_fan_zero_rpm_fans 0' "$STATE/status_during"
-
-# 38. The status file leaves the fans out when no fan can be read.
-reset; rm -f "$STATE/fans"
-run 0 0
-check "status fans: count omitted"  [ "$(grep -c '^p4_fan_zero_rpm_fans ' "$STATE/status_during")" -eq 0 ]
-check "status fans: rpm omitted"    [ "$(grep -c '^p4_fan_rpm' "$STATE/status_during")" -eq 0 ]
-
-# 39. The status file has one RPM series per fan, without the RPM suffix.
-reset
-run 0 0
-check "status rpm: Fan1A"          grep -qx 'p4_fan_rpm{fan="Fan1A"} 4800' "$STATE/status_during"
-check "status rpm: Fan1B"          grep -qx 'p4_fan_rpm{fan="Fan1B"} 4800' "$STATE/status_during"
-check "status rpm: two series"     [ "$(grep -c '^p4_fan_rpm{' "$STATE/status_during")" -eq 2 ]
-
-# 40. A dead fan reads 0 in its own series; a fan without a value is left out.
-reset
-printf 'Fan1A RPM | 30h | ok | 12.1 | 4800 RPM\nFan3A RPM | 32h | ok | 12.1 | 0 RPM\nFan4A RPM | 33h | ok | 12.1 | 0.00 RPM\nFan6 RPM | 36h | ns | 12.1 | No Reading\n' > "$STATE/fans"
-run 0 0
-check "status rpm: dead fan 0"     grep -qx 'p4_fan_rpm{fan="Fan3A"} 0' "$STATE/status_during"
-check "status rpm: dead fan 0.00"  grep -qx 'p4_fan_rpm{fan="Fan4A"} 0' "$STATE/status"
-check "status rpm: live fan kept"  grep -qx 'p4_fan_rpm{fan="Fan1A"} 4800' "$STATE/status_during"
-check "status rpm: No Reading out" [ "$(grep -c 'fan="Fan6"' "$STATE/status_during")" -eq 0 ]
 
 if [ "$FAILED" -eq 0 ]; then
   echo "All tests passed."
