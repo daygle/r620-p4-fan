@@ -1,11 +1,13 @@
 #!/bin/bash
 # GPU-temperature-driven fan control for a Dell R620 (Proxmox host) with a
 # passively cooled Tesla P4 passed through to a VM. Settings: /etc/default/p4-fan
-#   - Day: normal curve (DAY_CURVE), aims for ~65-70 C.
-#   - Night: quieter curve (QUIET_CURVE), lets the card run ~70-75 C, ramps
-#     hard past 78 C.
-#   - Fans step up at once and step down only after HYSTERESIS degrees below
-#     the step and DROP_DELAY seconds of wanting the lower speed.
+#   - CONTROL=target (default): holds the GPU at DAY_TARGET or, at night, the
+#     warmer and quieter QUIET_TARGET. The fans speed up while the card is above
+#     the target and slow down gradually while it is below, between FAN_MIN and
+#     FAN_MAX percent.
+#   - CONTROL=curve: fixed steps from DAY_CURVE and QUIET_CURVE. Fans step up at
+#     once and step down only after HYSTERESIS degrees below the step and
+#     DROP_DELAY seconds of wanting the lower speed.
 #   - Checks the numeric settings and the curves at start-up; a bad value logs
 #     one error and exits before the fans are touched. Exit status 78 tells
 #     p4-fan.service not to restart it.
@@ -46,7 +48,7 @@ load_env() {   # read KEY=VALUE lines like systemd's EnvironmentFile: trim, unqu
       val=${BASH_REMATCH[1]}
     fi
     case $key in
-      VMID|QUIET_FROM|QUIET_UNTIL|DAY_CURVE|QUIET_CURVE|HYSTERESIS|DROP_DELAY|SYSTEM_MAX|GPU_MAX|INTERVAL|CMD_TIMEOUT)
+      VMID|QUIET_FROM|QUIET_UNTIL|CONTROL|DAY_TARGET|QUIET_TARGET|FAN_MIN|FAN_MAX|DAY_CURVE|QUIET_CURVE|HYSTERESIS|DROP_DELAY|SYSTEM_MAX|GPU_MAX|INTERVAL|CMD_TIMEOUT)
         printf -v "$key" '%s' "$val" ;;
     esac
   done < "$file"
@@ -63,9 +65,15 @@ SYSTEM_MAX=${SYSTEM_MAX:-75}    # CPU/exhaust temp (C) that returns control to i
 GPU_MAX=${GPU_MAX:-84}          # GPU temp (C) that returns control to iDRAC
 INTERVAL=${INTERVAL:-30}        # seconds between checks
 CMD_TIMEOUT=${CMD_TIMEOUT:-15}  # seconds before a hung qm or ipmitool call is killed
+CONTROL=${CONTROL:-target}      # target: hold a GPU temperature; curve: fixed steps
+DAY_TARGET=${DAY_TARGET:-65}    # GPU temp (C) to hold by day
+QUIET_TARGET=${QUIET_TARGET:-75}  # GPU temp (C) to hold in the quiet hours
+FAN_MIN=${FAN_MIN:-15}          # lowest fan percent with CONTROL=target
+FAN_MAX=${FAN_MAX:-60}          # highest fan percent with CONTROL=target
 # Fan curves: TEMP:PERCENT steps, comma separated, highest temperature first.
 # The first step the GPU temperature reaches sets the fans; below the last
-# step, its percent is used.
+# step, its percent is used. CONTROL=target only starts from the percent that the
+# curve gives for the target.
 DAY_CURVE=${DAY_CURVE:-"80:60,76:50,72:40,68:30,62:25,0:20"}
 QUIET_CURVE=${QUIET_CURVE:-"82:40,78:35,74:30,68:25,62:20,0:15"}
 HYSTERESIS=${HYSTERESIS:-2}      # degrees below a step before the fans step down
@@ -75,6 +83,10 @@ DROP_DELAY=${DROP_DELAY:-120}   # seconds at a lower step before the fans step d
 RESUME_GAP=5      # degrees below SYSTEM_MAX and GPU_MAX before taking the fans again
 REFRESH=300       # seconds before an unchanged fan speed is sent again
 CONTROL_HOLD=600  # seconds iDRAC keeps the fans after repeated fan command failures
+BOOST=8           # degrees above the target that send the fans straight to FAN_MAX ...
+BOOST_GAP=3       # ... or this many below GPU_MAX, if that is lower
+KP=2              # fan percent per degree above the target (1 below it)
+MIN_CHANGE=2      # smallest fan percent change worth sending; double within 1 C of the target
 
 auto() {   # return the fans to iDRAC automatic control; log a failure
   local err
@@ -136,6 +148,14 @@ is_quiet() {
   fi
 }
 
+pick_mode() {   # set the day or night curve, target and name
+  if is_quiet; then
+    steps=$QUIET_CURVE; goal=$QUIET_TARGET; which=quiet
+  else
+    steps=$DAY_CURVE; goal=$DAY_TARGET; which=day
+  fi
+}
+
 fan_curve() {   # fan_curve "TEMP:PCT,..." GPU_C -> fan %
   local steps=$1 t=$2 pair pct
   steps=${steps//,/ }
@@ -145,6 +165,47 @@ fan_curve() {   # fan_curve "TEMP:PCT,..." GPU_C -> fan %
     if [ "$t" -ge "${pair%%:*}" ]; then pct=${pair#*:}; break; fi
   done
   echo "$pct"
+}
+
+# A PI controller in hundredths of a degree and of a percent. The speed is
+# "base" plus KP percent per degree above the target, or minus 1 percent per
+# degree below it. base starts at the curve's percent for the target, so the
+# fans rise before the card gets there. It then moves by 0.5% per minute for each
+# degree of error, until it is the speed that holds the target. Sets $target.
+hold_target() {   # GPU_C goal_C seconds_since_last_pass curve
+  local t=$(($1 * 100)) goal=$(($2 * 100)) dt=$3 lo=$((FAN_MIN * 100)) hi=$((FAN_MAX * 100))
+  local err out floor diff gain min
+  if [ "$dt" -lt 0 ]; then dt=0; elif [ "$dt" -gt 300 ]; then dt=300; fi
+  if [ -z "$last" ]; then
+    base=$(($(fan_curve "$4" "$2") * 100)); smooth=$t; fan=$lo; dt=0
+  fi
+  # nvidia-smi gives whole degrees: even out flicker, but follow a real jump.
+  diff=$((t - smooth))
+  if [ "${diff#-}" -lt 200 ]; then smooth=$(((smooth + t) / 2)); else smooth=$t; fi
+  err=$((smooth - goal))
+  gain=$KP; if [ "$err" -lt 0 ]; then gain=1; fi
+  out=$((base + gain * err))
+  # Leave base alone within 1 C of the target, and when the fans are already at
+  # the limit it would push them past.
+  if { [ "$err" -ge 100 ] && [ "$out" -lt "$hi" ]; } || { [ "$err" -le -100 ] && [ "$out" -gt "$lo" ]; }; then
+    base=$((base + err * dt / 120))
+    if [ "$base" -lt "$lo" ]; then base=$lo; elif [ "$base" -gt "$hi" ]; then base=$hi; fi
+    out=$((base + gain * err))
+  fi
+  if [ "$t" -ge $((goal + BOOST * 100)) ] || [ "$1" -ge $((GPU_MAX - BOOST_GAP)) ]; then out=$hi; fi
+  floor=$((fan - dt * 20 / 3))   # slow down by 4% per minute at most
+  if [ "$out" -lt "$floor" ]; then out=$floor; fi
+  if [ "$out" -lt "$lo" ]; then out=$lo; elif [ "$out" -gt "$hi" ]; then out=$hi; fi
+  fan=$out
+  target=$(((fan + 50) / 100))
+  if [ -n "$last" ]; then
+    diff=$((t - goal)); min=$MIN_CHANGE
+    if [ "${diff#-}" -le 100 ]; then min=$((2 * MIN_CHANGE)); fi
+    diff=$((target - last))
+    if [ "${diff#-}" -lt "$min" ] && [ "$target" != "$FAN_MIN" ] && [ "$target" != "$FAN_MAX" ]; then
+      target=$last
+    fi
+  fi
 }
 
 bad_setting() {   # name value wanted: report one error and exit
@@ -193,6 +254,20 @@ check_number SYSTEM_MAX  "$SYSTEM_MAX"  30  120
 check_number GPU_MAX     "$GPU_MAX"     30  120
 check_curve  DAY_CURVE   "$DAY_CURVE"
 check_curve  QUIET_CURVE "$QUIET_CURVE"
+case $CONTROL in
+  curve) ;;
+  target)
+    check_number FAN_MAX "$FAN_MAX" 1 100
+    check_number FAN_MIN "$FAN_MIN" 1 "$FAN_MAX"
+    # Stay below the temperature at which the fans are taken back from iDRAC.
+    for name in DAY_TARGET QUIET_TARGET; do
+      check_number "$name" "${!name}" 25 120
+      if [ "${!name}" -ge $((GPU_MAX - RESUME_GAP)) ]; then
+        bad_setting "$name" "${!name}" "less than $((GPU_MAX - RESUME_GAP)), which is GPU_MAX - $RESUME_GAP"
+      fi
+    done ;;
+  *) bad_setting CONTROL "$CONTROL" "target or curve" ;;
+esac
 
 # The watchdog is pinged once per pass. A pass takes at most INTERVAL plus
 # five calls that hang until they are killed (GPU temp, sensors, manual mode,
@@ -224,8 +299,13 @@ if [ -n "$once" ]; then   # dry run: print the choice, touch no fan
   elif [ "$t" -ge "$GPU_MAX" ]; then
     echo "GPU $g, system $y, iDRAC auto (GPU ${t}C >= ${GPU_MAX}C)"
   else
-    if is_quiet; then steps=$QUIET_CURVE; which=quiet; else steps=$DAY_CURVE; which=day; fi
-    echo "GPU $g, system $y, ${which} curve, fans $(fan_curve "$steps" "$t")%"
+    pick_mode
+    if [ "$CONTROL" = target ]; then
+      last=""; hold_target "$t" "$goal" 0 "$steps"
+      echo "GPU $g, system $y, ${which} target ${goal}C, fans start at ${target}%"
+    else
+      echo "GPU $g, system $y, ${which} curve, fans $(fan_curve "$steps" "$t")%"
+    fi
   fi
   exit 0
 fi
@@ -247,11 +327,13 @@ kind=""          # why iDRAC has the fans (see hand_back)
 last=""          # fan percent last set
 sent=0           # when it was last sent
 down_since=""    # when a lower speed was first wanted
+base=0 smooth=0 fan=0  # hold_target's state, reset when $last is empty
+prev=0           # when hold_target last ran
 fails=0          # failed reads in a row
 control_fails=0  # failed fan commands in a row
 hold_until=0     # iDRAC keeps the fans until then after failed fan commands
 hot=""           # set at a temperature limit, until RESUME_GAP below it
-logger -t p4-fan "started (VM $VMID, quiet ${QUIET_FROM}:00-${QUIET_UNTIL}:00)"
+logger -t p4-fan "started (VM $VMID, quiet ${QUIET_FROM}:00-${QUIET_UNTIL}:00, control $CONTROL)"
 while true; do
   heartbeat
   t=$(gpu_temp); s=$(system_temp); now=$(date +%s)
@@ -278,21 +360,26 @@ while true; do
     elif [ "$now" -lt "$hold_until" ]; then
       hand_back control "fan commands failed"
     else
-      if is_quiet; then steps=$QUIET_CURVE; which=quiet; else steps=$DAY_CURVE; which=day; fi
-      pct=$(fan_curve "$steps" "$t")
-      target=$pct
-      if [ -n "$last" ] && [ "$pct" -lt "$last" ]; then
-        # Step down only when the GPU is HYSTERESIS degrees below the step
-        # and the lower speed has been wanted for DROP_DELAY seconds.
-        target=$(fan_curve "$steps" $((t + HYSTERESIS)))
-        if [ "$target" -ge "$last" ]; then
-          target=$last; down_since=""
-        else
-          [ -n "$down_since" ] || down_since=$now
-          if [ $((now - down_since)) -lt "$DROP_DELAY" ]; then target=$last; fi
-        fi
+      pick_mode
+      if [ "$CONTROL" = target ]; then
+        hold_target "$t" "$goal" $((now - prev)) "$steps"
+        prev=$now; note="${which}, target ${goal}C"
       else
-        down_since=""
+        note=$which
+        target=$(fan_curve "$steps" "$t")
+        if [ -n "$last" ] && [ "$target" -lt "$last" ]; then
+          # Step down only when the GPU is HYSTERESIS degrees below the step
+          # and the lower speed has been wanted for DROP_DELAY seconds.
+          target=$(fan_curve "$steps" $((t + HYSTERESIS)))
+          if [ "$target" -ge "$last" ]; then
+            target=$last; down_since=""
+          else
+            [ -n "$down_since" ] || down_since=$now
+            if [ $((now - down_since)) -lt "$DROP_DELAY" ]; then target=$last; fi
+          fi
+        else
+          down_since=""
+        fi
       fi
       if [ "$target" != "$last" ] || [ $((now - sent)) -ge "$REFRESH" ]; then
         # A failed command may still have reached the BMC, so from here on the
@@ -302,7 +389,7 @@ while true; do
           control_fails=0; sent=$now
           if [ "$target" != "$last" ]; then
             last=$target; down_since=""
-            logger -t p4-fan "GPU ${t}C (${which}) -> fans ${target}%"
+            logger -t p4-fan "GPU ${t}C (${note}) -> fans ${target}%"
             check_fans
           fi
         else

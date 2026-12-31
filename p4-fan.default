@@ -9,16 +9,31 @@ VMID=100
 QUIET_FROM=20
 QUIET_UNTIL=7
 
+# target: hold the GPU at a temperature with the lowest fan speed that does it.
+# curve: fixed speeds from DAY_CURVE and QUIET_CURVE.
+CONTROL=target
+
+# GPU temperatures (C) to hold by day and in the quiet hours. Higher is quieter.
+# Each must be more than 5 below GPU_MAX.
+DAY_TARGET=65
+QUIET_TARGET=75
+
+# Lowest and highest fan percent with CONTROL=target. Some R620s report fan
+# warnings below about 12-15%.
+FAN_MIN=15
+FAN_MAX=60
+
 # Fan curves: TEMP:PERCENT steps, comma separated, highest temperature first.
 # The first step the GPU temperature reaches sets the fans; below the last
 # step, its percent is used. PERCENT is 1-100 and may not rise as TEMP falls.
-# Day: normal curve, aims for ~65-70 C.
+# Day: normal curve, aims for ~65-70 C. With CONTROL=target the script only
+# starts from the percent that the curve gives for the target, then adjusts it.
 DAY_CURVE=80:60,76:50,72:40,68:30,62:25,0:20
 
 # Night: quieter, lets the card run ~70-75 C and ramps hard past 78 C.
 QUIET_CURVE=82:40,78:35,74:30,68:25,62:20,0:15
 
-# Fans step up at once, but step down only when the GPU is HYSTERESIS degrees
+# CONTROL=curve only. Fans step up at once, but step down only when the GPU is HYSTERESIS degrees
 # below the step and the lower speed has been wanted for DROP_DELAY seconds.
 # Set DROP_DELAY=0 to step down at once.
 HYSTERESIS=2
@@ -30,7 +45,7 @@ DROP_DELAY=120
 SYSTEM_MAX=75
 
 # GPU temperature at or above this hands the fans back to iDRAC automatic
-# control. This is above the top step of both curves (60% day, 40% night).
+# control. This is above both targets and the top step of both curves.
 GPU_MAX=84
 
 # Seconds between checks. Shortened at start-up if it would outlast the
