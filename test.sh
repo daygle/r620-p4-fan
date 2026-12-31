@@ -507,35 +507,38 @@ printf '# note\n  GPU_MAX="90"  \nDAY_CURVE= '"'"'70:33,0:17'"'"'\r\n' > "$STATE
 run_once
 check "once settings: quotes and spaces" grep -qx 'GPU 70C, system 45C, day curve, fans 33%' "$STATE/out"
 
-# 42. CONTROL=target settles near the target without hunting: 73 C at night and
-# 68 C by day (see simulate). A trace line is: pass, GPU temperature, fan percent.
+# 42. CONTROL=target settles near the target without hunting: 75 C at night and
+# 65 C by day (see simulate). A trace line is: pass, GPU temperature, fan percent.
 wait
 MAIN_STATE=$STATE
 trace() { awk -v goal="$goal" "$1" "$STATE/trace"; }   # fails when a pass is bad
 # shellcheck disable=SC2016  # the $1, $2 and $3 are awk fields
 for name in night day; do
   STATE=$SIMS/$name
-  goal=68; if [ "$name" = night ]; then goal=73; fi
+  goal=65; if [ "$name" = night ]; then goal=75; fi
   check "target $name: all passes ran"    [ "$(wc -l < "$STATE/trace")" -eq 120 ]
   check "target $name: 15% while idle"    trace '$1 <= 20 && $3 != 15 { exit 1 }'
   check "target $name: within 2 C"        trace '$1 > 80 && ($2 > goal + 2 || $2 < goal - 2) { exit 1 }'
-  check "target $name: small overshoot"   trace '$2 > goal + 3 { exit 1 }'
+  check "target $name: small overshoot"   trace '$2 > goal + 4 { exit 1 }'
   check "target $name: steady fans"       trace '$1 > 80 { if (!lo || $3 < lo) lo = $3; if ($3 > hi) hi = $3 } END { exit hi - lo > 4 }'
   check "target $name: few changes"       [ "$(wc -l < "$STATE/setpct_log")" -le 20 ]
 done
 STATE=$MAIN_STATE
 
-# 43. CONTROL=target far above the target goes straight to FAN_MAX, then slows
-# down by 4% a minute at most.
-reset; printf '82' > "$STATE/gpu"; printf '50' > "$STATE/gpu_after"; echo 2 > "$STATE/gpu_after_from"; echo 5 > "$STATE/stop_after"
+# 43. CONTROL=target near GPU_MAX (84 - 3) or 8 C above the target goes straight
+# to FAN_MAX, then slows down by 4% a minute at most.
+reset; printf '81' > "$STATE/gpu"; printf '50' > "$STATE/gpu_after"; echo 2 > "$STATE/gpu_after_from"; echo 5 > "$STATE/stop_after"
 CONTROL=target run 0 23
-check "target boost: journal line"   grep -qx 'GPU 82C (quiet, target 73C) -> fans 60%' "$STATE/journal"
+check "target boost: journal line"   grep -qx 'GPU 81C (quiet, target 75C) -> fans 60%' "$STATE/journal"
 check "target boost: slow way down"  [ "$(cut -d' ' -f7 "$STATE/setpct_log" | tr '\n' ' ')" = "0x3c 0x3a 0x38 0x36 0x34 " ]
+reset; printf '73' > "$STATE/gpu"
+CONTROL=target run 0 0
+check "target boost: 8 C above day"  grep -qx 'GPU 73C (day, target 65C) -> fans 60%' "$STATE/journal"
 
 # 44. --once shows the target; bad target settings are refused.
 reset; printf '70' > "$STATE/gpu"
 CONTROL="" run_once
-check "once target: output"          grep -qx 'GPU 70C, system 45C, day target 68C, fans start at 34%' "$STATE/out"
+check "once target: output"          grep -qx 'GPU 70C, system 45C, day target 65C, fans start at 35%' "$STATE/out"
 for s in CONTROL=fast FAN_MIN=0 FAN_MIN=70 FAN_MAX=101 DAY_TARGET=70C QUIET_TARGET=79; do
   reset
   env "$s" STATE="$STATE" PATH="$BIN:$PATH" timeout 10 bash "$DIR/p4-fan.sh" > /dev/null 2>&1

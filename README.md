@@ -21,12 +21,12 @@ lowest fan speed that does the job, with a warmer, quieter target at night.
 
 ### Target temperature (default)
 
-With `CONTROL=target` the script holds the GPU at **68 °C by day** and **73 °C
+With `CONTROL=target` the script holds the GPU at **65 °C by day** and **75 °C
 at night** (`DAY_TARGET` / `QUIET_TARGET`). A higher target is quieter.
 
 - Below the target the fans slow down, to 15% (`FAN_MIN`) when the card is cool.
-- Above it they speed up, to 60% (`FAN_MAX`) at most. At 8 °C above the target
-  they go to `FAN_MAX` at once.
+- Above it they speed up, to 60% (`FAN_MAX`) at most. At 8 °C above the target,
+  or 3 °C below `GPU_MAX` if that is lower, they go to `FAN_MAX` at once.
 - The script learns the speed that holds the target: it starts from the percent
   the curve below gives for that temperature and adjusts it slowly. The fans
   slow down by at most 4% a minute, and changes under 2% (4% within 1 °C of the
@@ -117,7 +117,7 @@ server suddenly gets loud, the script is not in control: check
 
    ```bash
    journalctl -t p4-fan -f
-   # GPU 71C (day, target 68C) -> fans 36%
+   # GPU 71C (day, target 65C) -> fans 37%
    ```
 
 ## Configure
@@ -130,7 +130,7 @@ Edit `/etc/default/p4-fan`, then `systemctl restart p4-fan`. Write one
 | `VMID` | `100` | VM the GPU is passed through to |
 | `QUIET_FROM` / `QUIET_UNTIL` | `20` / `7` | Night curve hours, host local time (`timedatectl`) |
 | `CONTROL` | `target` | `target` holds a temperature, `curve` uses fixed steps |
-| `DAY_TARGET` / `QUIET_TARGET` | `68` / `73` | GPU temperature to hold by day / at night |
+| `DAY_TARGET` / `QUIET_TARGET` | `65` / `75` | GPU temperature to hold by day / at night |
 | `FAN_MIN` / `FAN_MAX` | `15` / `60` | Lowest and highest fan percent with `CONTROL=target` |
 | `DAY_CURVE` | `80:60,76:50,72:40,68:30,62:25,0:20` | Day fan curve: `TEMP:PCT` steps, highest first |
 | `QUIET_CURVE` | `82:40,78:35,74:30,68:25,62:20,0:15` | Night fan curve: `TEMP:PCT` steps, highest first |
@@ -170,7 +170,7 @@ fans stay with iDRAC. The service then stays stopped (it is not restarted every
 
 ```bash
 /opt/r620-p4-fan/p4-fan.sh --once
-# GPU 70C, system 45C, day target 68C, fans start at 34%
+# GPU 70C, system 45C, day target 65C, fans start at 35%
 ```
 
 Run as root on the Proxmox host. It reads the temperatures once, prints the

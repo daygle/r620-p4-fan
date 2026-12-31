@@ -15,8 +15,8 @@ CONTROL=target
 
 # GPU temperatures (C) to hold by day and in the quiet hours. Higher is quieter.
 # Each must be more than 5 below GPU_MAX.
-DAY_TARGET=68
-QUIET_TARGET=73
+DAY_TARGET=65
+QUIET_TARGET=75
 
 # Lowest and highest fan percent with CONTROL=target. Some R620s report fan
 # warnings below about 12-15%.

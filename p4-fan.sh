@@ -66,8 +66,8 @@ GPU_MAX=${GPU_MAX:-84}          # GPU temp (C) that returns control to iDRAC
 INTERVAL=${INTERVAL:-30}        # seconds between checks
 CMD_TIMEOUT=${CMD_TIMEOUT:-15}  # seconds before a hung qm or ipmitool call is killed
 CONTROL=${CONTROL:-target}      # target: hold a GPU temperature; curve: fixed steps
-DAY_TARGET=${DAY_TARGET:-68}    # GPU temp (C) to hold by day
-QUIET_TARGET=${QUIET_TARGET:-73}  # GPU temp (C) to hold in the quiet hours
+DAY_TARGET=${DAY_TARGET:-65}    # GPU temp (C) to hold by day
+QUIET_TARGET=${QUIET_TARGET:-75}  # GPU temp (C) to hold in the quiet hours
 FAN_MIN=${FAN_MIN:-15}          # lowest fan percent with CONTROL=target
 FAN_MAX=${FAN_MAX:-60}          # highest fan percent with CONTROL=target
 # Fan curves: TEMP:PERCENT steps, comma separated, highest temperature first.
@@ -83,7 +83,8 @@ DROP_DELAY=${DROP_DELAY:-120}   # seconds at a lower step before the fans step d
 RESUME_GAP=5      # degrees below SYSTEM_MAX and GPU_MAX before taking the fans again
 REFRESH=300       # seconds before an unchanged fan speed is sent again
 CONTROL_HOLD=600  # seconds iDRAC keeps the fans after repeated fan command failures
-BOOST=8           # degrees above the target that send the fans straight to FAN_MAX
+BOOST=8           # degrees above the target that send the fans straight to FAN_MAX ...
+BOOST_GAP=3       # ... or this many below GPU_MAX, if that is lower
 KP=2              # fan percent per degree above the target (1 below it)
 MIN_CHANGE=2      # smallest fan percent change worth sending; double within 1 C of the target
 
@@ -191,7 +192,7 @@ hold_target() {   # GPU_C goal_C seconds_since_last_pass curve
     if [ "$base" -lt "$lo" ]; then base=$lo; elif [ "$base" -gt "$hi" ]; then base=$hi; fi
     out=$((base + gain * err))
   fi
-  if [ "$t" -ge $((goal + BOOST * 100)) ]; then out=$hi; fi
+  if [ "$t" -ge $((goal + BOOST * 100)) ] || [ "$1" -ge $((GPU_MAX - BOOST_GAP)) ]; then out=$hi; fi
   floor=$((fan - dt * 20 / 3))   # slow down by 4% per minute at most
   if [ "$out" -lt "$floor" ]; then out=$floor; fi
   if [ "$out" -lt "$lo" ]; then out=$lo; elif [ "$out" -gt "$hi" ]; then out=$hi; fi
