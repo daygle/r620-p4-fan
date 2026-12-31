@@ -63,6 +63,7 @@ if [ "$name" = "sdr" ]; then
   from=$(cat "$STATE/sdr_fail_from" 2>/dev/null || echo 0)
   [ "$from" -gt 0 ] && [ "$n" -ge "$from" ] && exit 1
   from=$(cat "$STATE/sdr_hot_from" 2>/dev/null || echo 0)
+  if [ "$n" = "$(cat "$STATE/sdr_spike_at" 2>/dev/null)" ]; then from=$n; fi   # hot once
   if [ "$from" -gt 0 ] && [ "$n" -ge "$from" ]; then cat "$STATE/sdr_hot"; else cat "$STATE/sdr" 2>/dev/null; fi
   exit 0
 fi
@@ -81,22 +82,31 @@ EOF
 cat > "$BIN/sleep" <<'EOF'
 #!/bin/bash
 # fake sleep: advance the fake clock, record the interval, count loop passes
-# and stop after stop_after. With $STATE/watts, also heat or cool a fake P4.
+# and stop after stop_after. With $STATE/watts, also heat or cool a fake P4
+# and, with $STATE/cpu_watts, a fake CPU.
 echo "$*" >> "$STATE/sleep_arg"
 echo $(( $(cat "$STATE/clock" 2>/dev/null || echo 1000) + $* )) > "$STATE/clock"
 n=$(cat "$STATE/sleeps" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/sleeps"
 if [ -f "$STATE/watts" ]; then
-  # Heatsink model in a 28 C room: 2.2 C/W at 15% fans (26 W gives the 86 C in
-  # the README), 1.0 C/W at 60%, 100 J/C. $STATE/watts holds "watts passes" lines.
   pct=$((16#$(tail -n1 "$STATE/setpct_log" | sed 's/.*0x//')))
-  awk -v n="$n" -v pct="$pct" -v dt="$1" -v temp="$(cat "$STATE/temp")" '
-    { end += $2; if (!w && n <= end) w = $1 }
-    END { b = 1.2 / (15^-0.8 - 60^-0.8); r = 1 - b * 60^-0.8 + b * pct^-0.8
-          for (i = 0; i < dt; i++) temp += (w - (temp - 28) / r) / 100
-          print temp }' "$STATE/watts" > "$STATE/temp.new"
-  mv "$STATE/temp.new" "$STATE/temp"
+  heat() {   # name room_C C/W_at_15% C/W_at_60% J/C: one step of $STATE/<name>_temp
+    # $STATE/<name>watts holds "watts passes" lines.
+    awk -v n="$n" -v pct="$pct" -v dt="$dt" -v temp="$(cat "$STATE/$1temp")" \
+      -v room="$2" -v r15="$3" -v r60="$4" -v cap="$5" '
+      { end += $2; if (!w && n <= end) w = $1 }
+      END { b = (r15 - r60) / (15^-0.8 - 60^-0.8); r = r60 - b * 60^-0.8 + b * pct^-0.8
+            for (i = 0; i < dt; i++) temp += (w - (temp - room) / r) / cap
+            print temp }' "$STATE/$1watts" > "$STATE/new"
+    mv "$STATE/new" "$STATE/$1temp"
+  }
+  dt=$1
+  heat "" 28 2.2 1.0 100   # the P4: 26 W at 15% fans gives about the 86 C in the README
   printf '%.0f' "$(cat "$STATE/temp")" > "$STATE/gpu"
-  echo "$n $(cat "$STATE/gpu") $pct" >> "$STATE/trace"
+  if [ -f "$STATE/cpu_watts" ]; then
+    heat cpu_ 30 0.75 0.35 150
+    printf 'CPU Temp | 01h | ok | 3.1 | %.0f degrees C\n' "$(cat "$STATE/cpu_temp")" > "$STATE/sdr"
+  fi
+  echo "$n $(cat "$STATE/gpu") $pct $(grep -oE '[0-9]+ degrees' "$STATE/sdr" | sort -n | tail -n1)" >> "$STATE/trace"
 fi
 if [ "$n" -ge "$(cat "$STATE/stop_after" 2>/dev/null || echo 1)" ]; then kill -TERM "$PPID"; fi
 EOF
@@ -175,13 +185,18 @@ check() {   # check "name" command...
 
 # The simulations for test 42 take the longest, so they run beside the others.
 # A card idles at 8 W for 20 passes, then draws 30 W for 100 passes (an hour).
-simulate() {   # name quiet_from quiet_until
+# With a fourth argument the card stays idle and a CPU goes from 40 W to 65 W.
+simulate() {   # name quiet_from quiet_until [cpu]
   STATE=$SIMS/$1; mkdir "$STATE"; reset
   echo 45 > "$STATE/temp"; printf '8 20\n30 100\n' > "$STATE/watts"; echo 120 > "$STATE/stop_after"
+  if [ -n "${4:-}" ]; then
+    echo '8 120' > "$STATE/watts"; echo 45 > "$STATE/cpu_temp"; printf '40 20\n65 100\n' > "$STATE/cpu_watts"
+  fi
   CONTROL="" LIMIT=60 run "$2" "$3"
 }
 simulate night 0 23 &
 simulate day 0 0 &
+simulate cpu 0 23 cpu &
 
 # 1. Normal control: cool GPU on the day curve -> manual, 20%, set once.
 reset
@@ -523,6 +538,16 @@ for name in night day; do
   check "target $name: steady fans"       trace '$1 > 80 { if (!lo || $3 < lo) lo = $3; if ($3 > hi) hi = $3 } END { exit hi - lo > 4 }'
   check "target $name: few changes"       [ "$(wc -l < "$STATE/setpct_log")" -le 20 ]
 done
+STATE=$SIMS/cpu; goal=60
+# shellcheck disable=SC2016
+{
+  check "cpu target: all passes ran"   [ "$(wc -l < "$STATE/trace")" -eq 120 ]
+  check "cpu target: within 2 C"       trace '$1 > 90 && ($4 > goal + 2 || $4 < goal - 2) { exit 1 }'
+  check "cpu target: below SYSTEM_MAX" trace '$4 >= 75 { exit 1 }'
+  check "cpu target: steady fans"      trace '$1 > 90 { if (!lo || $3 < lo) lo = $3; if ($3 > hi) hi = $3 } END { exit hi - lo > 4 }'
+  check "cpu target: few changes"      [ "$(wc -l < "$STATE/setpct_log")" -le 20 ]
+  check "cpu target: journal line"     grep -qE '^system 6[0-9]C \(target 60C\), GPU [0-9]+C \(quiet\) -> fans [0-9]+%$' "$STATE/journal"
+}
 STATE=$MAIN_STATE
 
 # 43. CONTROL=target near GPU_MAX (84 - 3) or 8 C above the target goes straight
@@ -535,11 +560,23 @@ reset; printf '73' > "$STATE/gpu"
 CONTROL=target run 0 0
 check "target boost: 8 C above day"  grep -qx 'GPU 73C (day, target 65C) -> fans 60%' "$STATE/journal"
 
+# 43b. One short CPU spike does not move the fans; a CPU 3 C below SYSTEM_MAX
+# for long enough sends them to FAN_MAX without a handover to iDRAC.
+reset; printf 'CPU Temp | 01h | ok | 3.1 | 52 degrees C\n' > "$STATE/sdr"
+printf 'CPU Temp | 01h | ok | 3.1 | 74 degrees C\n' > "$STATE/sdr_hot"; echo 3 > "$STATE/sdr_spike_at"
+echo 5 > "$STATE/stop_after"
+CONTROL=target run 0 23
+check "cpu spike: fans stay at 15%"  [ "$(cut -d' ' -f7 "$STATE/setpct_log" | sort -u)" = "0x0f" ]
+reset; printf 'CPU Temp | 01h | ok | 3.1 | 73 degrees C\n' > "$STATE/sdr"
+CONTROL=target run 0 23
+check "cpu near limit: fans 60%"     grep -qx 'system 73C (target 60C), GPU 45C (quiet) -> fans 60%' "$STATE/journal"
+check "cpu near limit: no fallback"  [ "$(grep -c '0x01 0x01' "$STATE/calls")" -eq 1 ]
+
 # 44. --once shows the target; bad target settings are refused.
 reset; printf '70' > "$STATE/gpu"
 CONTROL="" run_once
-check "once target: output"          grep -qx 'GPU 70C, system 45C, day target 65C, fans start at 35%' "$STATE/out"
-for s in CONTROL=fast FAN_MIN=0 FAN_MIN=70 FAN_MAX=101 DAY_TARGET=70C QUIET_TARGET=79; do
+check "once target: output"          grep -qx 'GPU 70C, system 45C, day target 65C, system target 60C, fans start at 35%' "$STATE/out"
+for s in CONTROL=fast FAN_MIN=0 FAN_MIN=70 FAN_MAX=101 DAY_TARGET=70C QUIET_TARGET=79 SYSTEM_TARGET=70; do
   reset
   env "$s" STATE="$STATE" PATH="$BIN:$PATH" timeout 10 bash "$DIR/p4-fan.sh" > /dev/null 2>&1
   check "bad $s: logged"             grep -q "^bad ${s%%=*} '${s#*=}' in " "$STATE/journal"

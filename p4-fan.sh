@@ -4,7 +4,8 @@
 #   - CONTROL=target (default): holds the GPU at DAY_TARGET or, at night, the
 #     warmer and quieter QUIET_TARGET. The fans speed up while the card is above
 #     the target and slow down gradually while it is below, between FAN_MIN and
-#     FAN_MAX percent.
+#     FAN_MAX percent. The hottest system sensor (CPUs, exhaust) is held at
+#     SYSTEM_TARGET the same way, and the higher of the two speeds is used.
 #   - CONTROL=curve: fixed steps from DAY_CURVE and QUIET_CURVE. Fans step up at
 #     once and step down only after HYSTERESIS degrees below the step and
 #     DROP_DELAY seconds of wanting the lower speed.
@@ -48,7 +49,7 @@ load_env() {   # read KEY=VALUE lines like systemd's EnvironmentFile: trim, unqu
       val=${BASH_REMATCH[1]}
     fi
     case $key in
-      VMID|QUIET_FROM|QUIET_UNTIL|CONTROL|DAY_TARGET|QUIET_TARGET|FAN_MIN|FAN_MAX|DAY_CURVE|QUIET_CURVE|HYSTERESIS|DROP_DELAY|SYSTEM_MAX|GPU_MAX|INTERVAL|CMD_TIMEOUT)
+      VMID|QUIET_FROM|QUIET_UNTIL|CONTROL|DAY_TARGET|QUIET_TARGET|FAN_MIN|FAN_MAX|DAY_CURVE|QUIET_CURVE|HYSTERESIS|DROP_DELAY|SYSTEM_MAX|GPU_MAX|SYSTEM_TARGET|INTERVAL|CMD_TIMEOUT)
         printf -v "$key" '%s' "$val" ;;
     esac
   done < "$file"
@@ -68,6 +69,7 @@ CMD_TIMEOUT=${CMD_TIMEOUT:-15}  # seconds before a hung qm or ipmitool call is k
 CONTROL=${CONTROL:-target}      # target: hold a GPU temperature; curve: fixed steps
 DAY_TARGET=${DAY_TARGET:-65}    # GPU temp (C) to hold by day
 QUIET_TARGET=${QUIET_TARGET:-75}  # GPU temp (C) to hold in the quiet hours
+SYSTEM_TARGET=${SYSTEM_TARGET:-60}  # hottest CPU/exhaust temp (C) to hold, day and night
 FAN_MIN=${FAN_MIN:-15}          # lowest fan percent with CONTROL=target
 FAN_MAX=${FAN_MAX:-60}          # highest fan percent with CONTROL=target
 # Fan curves: TEMP:PERCENT steps, comma separated, highest temperature first.
@@ -79,6 +81,10 @@ QUIET_CURVE=${QUIET_CURVE:-"82:40,78:35,74:30,68:25,62:20,0:15"}
 HYSTERESIS=${HYSTERESIS:-2}      # degrees below a step before the fans step down
 DROP_DELAY=${DROP_DELAY:-120}   # seconds at a lower step before the fans step down
 
+# State of hold_target, set afresh when $last is empty.
+declare -A base smooth   # per loop: gpu and system
+fan=0 driver=gpu         # speed in hundredths of a percent, and the loop that chose it
+
 # Fixed limits, not settings.
 RESUME_GAP=5      # degrees below SYSTEM_MAX and GPU_MAX before taking the fans again
 REFRESH=300       # seconds before an unchanged fan speed is sent again
@@ -86,6 +92,7 @@ CONTROL_HOLD=600  # seconds iDRAC keeps the fans after repeated fan command fail
 BOOST=8           # degrees above the target that send the fans straight to FAN_MAX ...
 BOOST_GAP=3       # ... or this many below GPU_MAX, if that is lower
 KP=2              # fan percent per degree above the target (1 below it)
+SYSTEM_SMOOTH=4   # passes over which the system temperature is averaged
 MIN_CHANGE=2      # smallest fan percent change worth sending; double within 1 C of the target
 
 auto() {   # return the fans to iDRAC automatic control; log a failure
@@ -167,40 +174,61 @@ fan_curve() {   # fan_curve "TEMP:PCT,..." GPU_C -> fan %
   echo "$pct"
 }
 
-# A PI controller in hundredths of a degree and of a percent. The speed is
-# "base" plus KP percent per degree above the target, or minus 1 percent per
-# degree below it. base starts at the curve's percent for the target, so the
-# fans rise before the card gets there. It then moves by 0.5% per minute for each
-# degree of error, until it is the speed that holds the target. Sets $target.
-hold_target() {   # GPU_C goal_C seconds_since_last_pass curve
-  local t=$(($1 * 100)) goal=$(($2 * 100)) dt=$3 lo=$((FAN_MIN * 100)) hi=$((FAN_MAX * 100))
-  local err out floor diff gain min
-  if [ "$dt" -lt 0 ]; then dt=0; elif [ "$dt" -gt 300 ]; then dt=300; fi
-  if [ -z "$last" ]; then
-    base=$(($(fan_curve "$4" "$2") * 100)); smooth=$t; fan=$lo; dt=0
-  fi
-  # nvidia-smi gives whole degrees: even out flicker, but follow a real jump.
-  diff=$((t - smooth))
-  if [ "${diff#-}" -lt 200 ]; then smooth=$(((smooth + t) / 2)); else smooth=$t; fi
-  err=$((smooth - goal))
+# One PI controller, in hundredths of a degree and of a percent. Its speed is
+# "base" plus KP percent per degree above its target, or minus 1 percent per
+# degree below it. base moves by 0.5% per minute for each degree of error, until
+# it is the speed that holds the target. Uses hold_target's lo, hi and dt.
+control_loop() {   # gpu|system TEMP_C goal_C passes jump: sets $out
+  local loop=$1 t=$(($2 * 100)) goal=$(($3 * 100)) n=$4 jump=$5 diff err gain
+  # Average over about "n" passes to even out flicker and short spikes, but
+  # follow a change of "jump" (hundredths of a degree) or more at once.
+  diff=$((t - smooth[$loop]))
+  if [ "${diff#-}" -lt "$jump" ]; then smooth[$loop]=$((((n - 1) * smooth[$loop] + t) / n)); else smooth[$loop]=$t; fi
+  err=$((smooth[$loop] - goal))
   gain=$KP; if [ "$err" -lt 0 ]; then gain=1; fi
-  out=$((base + gain * err))
+  out=$((base[$loop] + gain * err))
   # Leave base alone within 1 C of the target, and when the fans are already at
   # the limit it would push them past.
-  if { [ "$err" -ge 100 ] && [ "$out" -lt "$hi" ]; } || { [ "$err" -le -100 ] && [ "$out" -gt "$lo" ]; }; then
-    base=$((base + err * dt / 120))
-    if [ "$base" -lt "$lo" ]; then base=$lo; elif [ "$base" -gt "$hi" ]; then base=$hi; fi
-    out=$((base + gain * err))
+  if [ "$err" -ge 100 ] && [ "$driver" != "$loop" ] && [ "$out" -lt "$fan" ]; then
+    base[$loop]=$((fan - gain * err))   # too warm at the other loop's speed: start from there
+  elif [ "$err" -ge 100 ] && [ "$out" -lt "$hi" ]; then
+    base[$loop]=$((base[$loop] + err * dt / 120))
+  elif [ "$err" -le -100 ] && [ "$out" -gt "$lo" ] && [ "$driver" = "$loop" ]; then
+    base[$loop]=$((base[$loop] + err * dt / 120))
   fi
-  if [ "$t" -ge $((goal + BOOST * 100)) ] || [ "$1" -ge $((GPU_MAX - BOOST_GAP)) ]; then out=$hi; fi
+  if [ "${base[$loop]}" -lt "$lo" ]; then base[$loop]=$lo; elif [ "${base[$loop]}" -gt "$hi" ]; then base[$loop]=$hi; fi
+  out=$((base[$loop] + gain * err))
+}
+
+# Work out a speed for the GPU and one for the hottest system sensor, and use
+# the higher one. The GPU starts from the curve's percent for its target, so the
+# fans rise before the card gets there. Sets $target and $driver.
+hold_target() {   # GPU_C SYSTEM_C gpu_goal_C seconds_since_last_pass curve
+  local t=$1 s=$2 goal=$3 dt=$4 lo=$((FAN_MIN * 100)) hi=$((FAN_MAX * 100))
+  local out gpu_out floor diff min
+  if [ "$dt" -lt 0 ]; then dt=0; elif [ "$dt" -gt 300 ]; then dt=300; fi
+  if [ -z "$last" ]; then
+    base=([gpu]=$(($(fan_curve "$5" "$goal") * 100)) [system]=$lo)
+    smooth=([gpu]=$((t * 100)) [system]=$((s * 100)))
+    fan=$lo; dt=0; driver=gpu
+  fi
+  control_loop gpu "$t" "$goal" 2 200; gpu_out=$out
+  if [ "$t" -ge $((goal + BOOST)) ] || [ "$t" -ge $((GPU_MAX - BOOST_GAP)) ]; then gpu_out=$hi; fi
+  control_loop system "$s" "$SYSTEM_TARGET" "$SYSTEM_SMOOTH" 100000   # CPUs spike: never jump
+  if [ "${smooth[system]}" -ge $(((SYSTEM_MAX - BOOST_GAP) * 100)) ]; then out=$hi; fi
+  if [ "$out" -gt "$gpu_out" ] && [ "$out" -gt "$lo" ]; then
+    driver=system; diff=$((s - SYSTEM_TARGET))
+  else
+    driver=gpu; diff=$((t - goal)); out=$gpu_out
+  fi
   floor=$((fan - dt * 20 / 3))   # slow down by 4% per minute at most
   if [ "$out" -lt "$floor" ]; then out=$floor; fi
   if [ "$out" -lt "$lo" ]; then out=$lo; elif [ "$out" -gt "$hi" ]; then out=$hi; fi
   fan=$out
   target=$(((fan + 50) / 100))
   if [ -n "$last" ]; then
-    diff=$((t - goal)); min=$MIN_CHANGE
-    if [ "${diff#-}" -le 100 ]; then min=$((2 * MIN_CHANGE)); fi
+    min=$MIN_CHANGE
+    if [ "${diff#-}" -le 1 ]; then min=$((2 * MIN_CHANGE)); fi
     diff=$((target - last))
     if [ "${diff#-}" -lt "$min" ] && [ "$target" != "$FAN_MIN" ] && [ "$target" != "$FAN_MAX" ]; then
       target=$last
@@ -265,7 +293,11 @@ case $CONTROL in
       if [ "${!name}" -ge $((GPU_MAX - RESUME_GAP)) ]; then
         bad_setting "$name" "${!name}" "less than $((GPU_MAX - RESUME_GAP)), which is GPU_MAX - $RESUME_GAP"
       fi
-    done ;;
+    done
+    check_number SYSTEM_TARGET "$SYSTEM_TARGET" 25 120
+    if [ "$SYSTEM_TARGET" -ge $((SYSTEM_MAX - RESUME_GAP)) ]; then
+      bad_setting SYSTEM_TARGET "$SYSTEM_TARGET" "less than $((SYSTEM_MAX - RESUME_GAP)), which is SYSTEM_MAX - $RESUME_GAP"
+    fi ;;
   *) bad_setting CONTROL "$CONTROL" "target or curve" ;;
 esac
 
@@ -301,8 +333,8 @@ if [ -n "$once" ]; then   # dry run: print the choice, touch no fan
   else
     pick_mode
     if [ "$CONTROL" = target ]; then
-      last=""; hold_target "$t" "$goal" 0 "$steps"
-      echo "GPU $g, system $y, ${which} target ${goal}C, fans start at ${target}%"
+      last=""; hold_target "$t" "$s" "$goal" 0 "$steps"
+      echo "GPU $g, system $y, ${which} target ${goal}C, system target ${SYSTEM_TARGET}C, fans start at ${target}%"
     else
       echo "GPU $g, system $y, ${which} curve, fans $(fan_curve "$steps" "$t")%"
     fi
@@ -327,7 +359,6 @@ kind=""          # why iDRAC has the fans (see hand_back)
 last=""          # fan percent last set
 sent=0           # when it was last sent
 down_since=""    # when a lower speed was first wanted
-base=0 smooth=0 fan=0  # hold_target's state, reset when $last is empty
 prev=0           # when hold_target last ran
 fails=0          # failed reads in a row
 control_fails=0  # failed fan commands in a row
@@ -362,10 +393,11 @@ while true; do
     else
       pick_mode
       if [ "$CONTROL" = target ]; then
-        hold_target "$t" "$goal" $((now - prev)) "$steps"
-        prev=$now; note="${which}, target ${goal}C"
+        hold_target "$t" "$s" "$goal" $((now - prev)) "$steps"
+        prev=$now; note="GPU ${t}C (${which}, target ${goal}C)"
+        if [ "$driver" = system ]; then note="system ${s}C (target ${SYSTEM_TARGET}C), GPU ${t}C (${which})"; fi
       else
-        note=$which
+        note="GPU ${t}C (${which})"
         target=$(fan_curve "$steps" "$t")
         if [ -n "$last" ] && [ "$target" -lt "$last" ]; then
           # Step down only when the GPU is HYSTERESIS degrees below the step
@@ -389,7 +421,7 @@ while true; do
           control_fails=0; sent=$now
           if [ "$target" != "$last" ]; then
             last=$target; down_since=""
-            logger -t p4-fan "GPU ${t}C (${note}) -> fans ${target}%"
+            logger -t p4-fan "${note} -> fans ${target}%"
             check_fans
           fi
         else
