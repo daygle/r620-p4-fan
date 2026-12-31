@@ -6,9 +6,8 @@ with a passively cooled **NVIDIA Tesla P4** passed through to a VM.
 iDRAC cannot see a third-party PCIe card's temperature, so it keeps the fans
 slow while the P4 cooks (86-88 °C at 26 W in a 28 °C garage). Fan Speed Offset
 fixes the heat but is loud all the time. This service reads the P4's
-temperature from inside the VM every 30 s and sets the fans to match: quiet
-when the card is cool, faster only when it needs it, with a quieter curve at
-night.
+temperature from inside the VM every 30 s and holds it at a target with the
+lowest fan speed that does the job, with a warmer, quieter target at night.
 
 ## How it works
 
@@ -20,7 +19,27 @@ night.
 - After each fan change it reads the fan RPMs (`ipmitool sdr type fan`) and
   logs a warning if a fan still reads 0 RPM.
 
-Default curves (`DAY_CURVE` / `QUIET_CURVE` in `/etc/default/p4-fan`):
+### Target temperature (default)
+
+With `CONTROL=target` the script holds the GPU at **68 °C by day** and **73 °C
+at night** (`DAY_TARGET` / `QUIET_TARGET`). A higher target is quieter.
+
+- Below the target the fans slow down, to 15% (`FAN_MIN`) when the card is cool.
+- Above it they speed up, to 60% (`FAN_MAX`) at most. At 8 °C above the target
+  they go to `FAN_MAX` at once.
+- The script learns the speed that holds the target: it starts from the percent
+  the curve below gives for that temperature and adjusts it slowly. The fans
+  slow down by at most 4% a minute, and changes under 2% (4% within 1 °C of the
+  target) are skipped, so the speed does not hunt up and down.
+
+A load that needs more air than the night curve gives runs cooler but louder
+than with the curve. Raise `QUIET_TARGET` (78 at most by default) to trade
+warmth for quiet.
+
+### Fixed curves
+
+With `CONTROL=curve` the fans follow fixed steps instead. Default curves
+(`DAY_CURVE` / `QUIET_CURVE` in `/etc/default/p4-fan`):
 
 | GPU °C | Day fans | Night fans |
 |---|---|---|
@@ -98,7 +117,7 @@ server suddenly gets loud, the script is not in control: check
 
    ```bash
    journalctl -t p4-fan -f
-   # GPU 71C (day) -> fans 30%
+   # GPU 71C (day, target 68C) -> fans 36%
    ```
 
 ## Configure
@@ -110,10 +129,13 @@ Edit `/etc/default/p4-fan`, then `systemctl restart p4-fan`. Write one
 |---|---|---|
 | `VMID` | `100` | VM the GPU is passed through to |
 | `QUIET_FROM` / `QUIET_UNTIL` | `20` / `7` | Night curve hours, host local time (`timedatectl`) |
+| `CONTROL` | `target` | `target` holds a temperature, `curve` uses fixed steps |
+| `DAY_TARGET` / `QUIET_TARGET` | `68` / `73` | GPU temperature to hold by day / at night |
+| `FAN_MIN` / `FAN_MAX` | `15` / `60` | Lowest and highest fan percent with `CONTROL=target` |
 | `DAY_CURVE` | `80:60,76:50,72:40,68:30,62:25,0:20` | Day fan curve: `TEMP:PCT` steps, highest first |
 | `QUIET_CURVE` | `82:40,78:35,74:30,68:25,62:20,0:15` | Night fan curve: `TEMP:PCT` steps, highest first |
-| `HYSTERESIS` | `2` | Degrees below a step before the fans step down |
-| `DROP_DELAY` | `120` | Seconds at a lower speed before the fans step down |
+| `HYSTERESIS` | `2` | Degrees below a step before the fans step down (`CONTROL=curve`) |
+| `DROP_DELAY` | `120` | Seconds at a lower speed before the fans step down (`CONTROL=curve`) |
 | `SYSTEM_MAX` | `75` | Sensor temperature that hands control back to iDRAC |
 | `GPU_MAX` | `84` | GPU temperature that hands control back to iDRAC |
 | `INTERVAL` | `30` | Seconds between checks; shortened at start-up to fit the 180 s watchdog |
@@ -121,12 +143,14 @@ Edit `/etc/default/p4-fan`, then `systemctl restart p4-fan`. Write one
 
 `DAY_CURVE` and `QUIET_CURVE` are comma-separated `TEMP:PERCENT` steps, highest
 temperature first. The first step the GPU temperature reaches sets the fans;
-if it is below every step, the percent of the last step is used. Fans step up
-at once, but step down only when the GPU is `HYSTERESIS` degrees (2) below the
-step and the lower speed has been wanted for `DROP_DELAY` seconds (120), so
-the speed does not flap near a step. Set `DROP_DELAY=0` to step down at once.
-An install whose `/etc/default/p4-fan` has no curve lines uses the same
-defaults built into `p4-fan.sh`. Some R620s report fan warnings below about
+if it is below every step, the percent of the last step is used. With
+`CONTROL=curve` the fans step up at once, but step down only when the GPU is
+`HYSTERESIS` degrees (2) below the step and the lower speed has been wanted for
+`DROP_DELAY` seconds (120), so the speed does not flap near a step. Set
+`DROP_DELAY=0` to step down at once.
+
+A setting that is missing from `/etc/default/p4-fan` uses the same default,
+built into `p4-fan.sh`. Some R620s report fan warnings below about
 12-15%.
 
 Each `TEMP` must be lower than the one before it, and each `PERCENT` must be
@@ -135,7 +159,9 @@ script logs an error and exits, so the fans stay with iDRAC.
 
 At start-up the script checks the numeric settings: `VMID` 100-999999999,
 `QUIET_FROM` and `QUIET_UNTIL` 0-23, `INTERVAL` and `CMD_TIMEOUT` 1-3600,
-`HYSTERESIS` 0-20, `DROP_DELAY` 0-3600, `SYSTEM_MAX` and `GPU_MAX` 30-120. A
+`HYSTERESIS` 0-20, `DROP_DELAY` 0-3600, `SYSTEM_MAX` and `GPU_MAX` 30-120. With
+`CONTROL=target` it also checks `FAN_MIN` and `FAN_MAX` (1-100, lowest first)
+and the targets (25 or more, and more than 5 below `GPU_MAX`). A
 value that is not a number in range logs one error, the script exits, and the
 fans stay with iDRAC. The service then stays stopped (it is not restarted every
 10 seconds) until you fix the setting and run `systemctl restart p4-fan`.
@@ -144,11 +170,12 @@ fans stay with iDRAC. The service then stays stopped (it is not restarted every
 
 ```bash
 /opt/r620-p4-fan/p4-fan.sh --once
-# GPU 70C, system 45C, day curve, fans 30%
+# GPU 70C, system 45C, day target 68C, fans start at 34%
 ```
 
 Run as root on the Proxmox host. It reads the temperatures once, prints the
-day or night curve and the fan percent it would choose, and exits. It reads
+day or night target (or curve) and the fan percent it would start with, and
+exits. It reads
 `/etc/default/p4-fan` itself (set `SETTINGS_FILE` to use another file). It
 sends no fan command and logs nothing to the journal.
 It prints `iDRAC auto (...)` when the GPU or a system sensor is at its limit,
@@ -167,7 +194,8 @@ sensor read failures, hung calls, the watchdog heartbeat and `INTERVAL`
 shortening, the GPU limit, the hot-sensor fallback, the night curve, custom or
 malformed curves from the settings, the start-up setting checks, the
 hysteresis and delay before stepping down, the fan RPM warning, `nvidia-smi`
-errors, taking the fans back from iDRAC and the `--once` dry run. No R620, root or IPMI needed.
+errors, taking the fans back from iDRAC, the `--once` dry run, and holding the
+target temperature of a simulated card. No R620, root or IPMI needed.
 
 ## Update
 
@@ -181,6 +209,10 @@ diff -u /etc/default/p4-fan p4-fan.default   # add new or changed settings by ha
 ./install.sh
 journalctl -t p4-fan -n 10 --no-pager        # expect "started ..." and a fan line
 ```
+
+Versions before `CONTROL` was added always used the curves. After updating from
+one, the script holds a target temperature. Add `CONTROL=curve` to
+`/etc/default/p4-fan` to keep the curves.
 
 `install.sh` restarts the service. During the restart the fans go back to iDRAC
 automatic control, then `p4-fan` takes them again. An older one-shot install

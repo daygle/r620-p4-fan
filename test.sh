@@ -5,7 +5,8 @@ set -u
 DIR=$(cd "$(dirname "$0")" && pwd)
 BIN=$(mktemp -d) || exit 1
 STATE=$(mktemp -d) || exit 1
-trap 'rm -rf "$BIN" "$STATE"' EXIT
+SIMS=$(mktemp -d) || exit 1   # state of the simulations that run in the background
+trap 'rm -rf "$BIN" "$STATE" "$SIMS"' EXIT
 REAL_SLEEP=$(command -v sleep)
 REAL_DATE=$(command -v date)
 export STATE REAL_SLEEP REAL_DATE
@@ -80,10 +81,23 @@ EOF
 cat > "$BIN/sleep" <<'EOF'
 #!/bin/bash
 # fake sleep: advance the fake clock, record the interval, count loop passes
-# and stop after stop_after
+# and stop after stop_after. With $STATE/watts, also heat or cool a fake P4.
 echo "$*" >> "$STATE/sleep_arg"
 echo $(( $(cat "$STATE/clock" 2>/dev/null || echo 1000) + $* )) > "$STATE/clock"
 n=$(cat "$STATE/sleeps" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/sleeps"
+if [ -f "$STATE/watts" ]; then
+  # Heatsink model in a 28 C room: 2.2 C/W at 15% fans (26 W gives the 86 C in
+  # the README), 1.0 C/W at 60%, 100 J/C. $STATE/watts holds "watts passes" lines.
+  pct=$((16#$(tail -n1 "$STATE/setpct_log" | sed 's/.*0x//')))
+  awk -v n="$n" -v pct="$pct" -v dt="$1" -v temp="$(cat "$STATE/temp")" '
+    { end += $2; if (!w && n <= end) w = $1 }
+    END { b = 1.2 / (15^-0.8 - 60^-0.8); r = 1 - b * 60^-0.8 + b * pct^-0.8
+          for (i = 0; i < dt; i++) temp += (w - (temp - 28) / r) / 100
+          print temp }' "$STATE/watts" > "$STATE/temp.new"
+  mv "$STATE/temp.new" "$STATE/temp"
+  printf '%.0f' "$(cat "$STATE/temp")" > "$STATE/gpu"
+  echo "$n $(cat "$STATE/gpu") $pct" >> "$STATE/trace"
+fi
 if [ "$n" -ge "$(cat "$STATE/stop_after" 2>/dev/null || echo 1)" ]; then kill -TERM "$PPID"; fi
 EOF
 
@@ -130,8 +144,8 @@ run() {   # run p4-fan.sh: quiet_from quiet_until [cmd_timeout] [watchdog_usec] 
     CMD_TIMEOUT="${3:-15}" WATCHDOG_USEC="${4:-}" INTERVAL="${5:-30}" \
     HYSTERESIS="${HYSTERESIS:-}" DROP_DELAY="${DROP_DELAY:-}" \
     SYSTEM_MAX="${SYSTEM_MAX:-}" GPU_MAX="${GPU_MAX:-}" \
-    DAY_CURVE="${DAY_CURVE:-}" QUIET_CURVE="${QUIET_CURVE:-}" \
-    timeout 10 bash "$DIR/p4-fan.sh" >/dev/null 2>&1
+    DAY_CURVE="${DAY_CURVE:-}" QUIET_CURVE="${QUIET_CURVE:-}" CONTROL="${CONTROL-curve}" \
+    timeout "${LIMIT:-10}" bash "$DIR/p4-fan.sh" >/dev/null 2>&1
   echo $? > "$STATE/rc"
 }
 
@@ -141,7 +155,7 @@ run_once() {   # run p4-fan.sh --once with settings from the environment
     CMD_TIMEOUT=15 WATCHDOG_USEC="" INTERVAL=30 \
     HYSTERESIS="${HYSTERESIS:-}" DROP_DELAY="${DROP_DELAY:-}" \
     SYSTEM_MAX="${SYSTEM_MAX:-}" GPU_MAX="${GPU_MAX:-}" \
-    DAY_CURVE="${DAY_CURVE:-}" QUIET_CURVE="${QUIET_CURVE:-}" \
+    DAY_CURVE="${DAY_CURVE:-}" QUIET_CURVE="${QUIET_CURVE:-}" CONTROL="${CONTROL-curve}" \
     SETTINGS_FILE="${SETTINGS_FILE:-$STATE/settings}" \
     timeout 10 bash "$DIR/p4-fan.sh" --once > "$STATE/out" 2> "$STATE/err"
   echo $? > "$STATE/rc"
@@ -158,6 +172,16 @@ check() {   # check "name" command...
     FAILED=$((FAILED + 1))
   fi
 }
+
+# The simulations for test 42 take the longest, so they run beside the others.
+# A card idles at 8 W for 20 passes, then draws 30 W for 100 passes (an hour).
+simulate() {   # name quiet_from quiet_until
+  STATE=$SIMS/$1; mkdir "$STATE"; reset
+  echo 45 > "$STATE/temp"; printf '8 20\n30 100\n' > "$STATE/watts"; echo 120 > "$STATE/stop_after"
+  CONTROL="" LIMIT=60 run "$2" "$3"
+}
+simulate night 0 23 &
+simulate day 0 0 &
 
 # 1. Normal control: cool GPU on the day curve -> manual, 20%, set once.
 reset
@@ -482,6 +506,42 @@ reset; printf '70' > "$STATE/gpu"
 printf '# note\n  GPU_MAX="90"  \nDAY_CURVE= '"'"'70:33,0:17'"'"'\r\n' > "$STATE/settings"
 run_once
 check "once settings: quotes and spaces" grep -qx 'GPU 70C, system 45C, day curve, fans 33%' "$STATE/out"
+
+# 42. CONTROL=target settles near the target without hunting: 73 C at night and
+# 68 C by day (see simulate). A trace line is: pass, GPU temperature, fan percent.
+wait
+MAIN_STATE=$STATE
+trace() { awk -v goal="$goal" "$1" "$STATE/trace"; }   # fails when a pass is bad
+# shellcheck disable=SC2016  # the $1, $2 and $3 are awk fields
+for name in night day; do
+  STATE=$SIMS/$name
+  goal=68; if [ "$name" = night ]; then goal=73; fi
+  check "target $name: all passes ran"    [ "$(wc -l < "$STATE/trace")" -eq 120 ]
+  check "target $name: 15% while idle"    trace '$1 <= 20 && $3 != 15 { exit 1 }'
+  check "target $name: within 2 C"        trace '$1 > 80 && ($2 > goal + 2 || $2 < goal - 2) { exit 1 }'
+  check "target $name: small overshoot"   trace '$2 > goal + 3 { exit 1 }'
+  check "target $name: steady fans"       trace '$1 > 80 { if (!lo || $3 < lo) lo = $3; if ($3 > hi) hi = $3 } END { exit hi - lo > 4 }'
+  check "target $name: few changes"       [ "$(wc -l < "$STATE/setpct_log")" -le 20 ]
+done
+STATE=$MAIN_STATE
+
+# 43. CONTROL=target far above the target goes straight to FAN_MAX, then slows
+# down by 4% a minute at most.
+reset; printf '82' > "$STATE/gpu"; printf '50' > "$STATE/gpu_after"; echo 2 > "$STATE/gpu_after_from"; echo 5 > "$STATE/stop_after"
+CONTROL=target run 0 23
+check "target boost: journal line"   grep -qx 'GPU 82C (quiet, target 73C) -> fans 60%' "$STATE/journal"
+check "target boost: slow way down"  [ "$(cut -d' ' -f7 "$STATE/setpct_log" | tr '\n' ' ')" = "0x3c 0x3a 0x38 0x36 0x34 " ]
+
+# 44. --once shows the target; bad target settings are refused.
+reset; printf '70' > "$STATE/gpu"
+CONTROL="" run_once
+check "once target: output"          grep -qx 'GPU 70C, system 45C, day target 68C, fans start at 34%' "$STATE/out"
+for s in CONTROL=fast FAN_MIN=0 FAN_MIN=70 FAN_MAX=101 DAY_TARGET=70C QUIET_TARGET=79; do
+  reset
+  env "$s" STATE="$STATE" PATH="$BIN:$PATH" timeout 10 bash "$DIR/p4-fan.sh" > /dev/null 2>&1
+  check "bad $s: logged"             grep -q "^bad ${s%%=*} '${s#*=}' in " "$STATE/journal"
+  check "bad $s: no fan calls"       [ ! -s "$STATE/calls" ]
+done
 
 if [ "$FAILED" -eq 0 ]; then
   echo "All tests passed."
