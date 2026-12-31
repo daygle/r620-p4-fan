@@ -9,9 +9,10 @@
 #   - Checks the numeric settings and the curves at start-up; a bad value logs
 #     one error and exits before the fans are touched.
 #   - Writes STATUS_FILE in Prometheus textfile format: GPU and system temp,
-#     fan percent, and 1 when p4-fan controls the fans or 0 when iDRAC does.
-#   - After a fan change, reads the fan RPMs and logs a warning if a fan still
-#     reads 0 RPM.
+#     fan percent, the number of fans reading 0 RPM, and 1 when p4-fan
+#     controls the fans or 0 when iDRAC does.
+#   - Reads the fan RPMs every pass; logs a warning if a fan still reads 0 RPM
+#     after a fan change.
 #   - With --once, prints the readings, the active curve and the fan percent
 #     it would choose, and exits without touching the fans.
 #   - Hands the fans back to iDRAC automatic (set iDRAC to Maximum performance
@@ -100,15 +101,20 @@ system_temp() {   # hottest IPMI temperature sensor (inlet, exhaust, CPUs)
     | grep -oE '[0-9]+ degrees C' | grep -oE '^[0-9]+' | sort -n | tail -1
 }
 
-check_fans() {   # warn when a fan still reads 0 RPM after a speed change
-  local zeros
-  zeros=$(timeout -k 5 "$CMD_TIMEOUT" ipmitool sdr type fan 2>/dev/null \
+read_fans() {   # read fan RPMs: sets fan_zero (count) and fan_zero_names
+  local out
+  fan_zero=""; fan_zero_names=""
+  out=$(timeout -k 5 "$CMD_TIMEOUT" ipmitool sdr type fan 2>/dev/null \
     | awk -F'|' '{ r=$NF; gsub(/^[ \t]+|[ \t]+$/, "", r)
-                   if (r ~ /^0+(\.0+)? *RPM$/) { n=$1; gsub(/^[ \t]+|[ \t]+$/, "", n); print n } }')
-  zeros=${zeros//$'\n'/, }
-  if [ -n "$zeros" ]; then
-    logger -t p4-fan "warning: fans still at 0 RPM after setting ${last}%: ${zeros}"
-  fi
+                   n=$1; gsub(/^[ \t]+|[ \t]+$/, "", n)
+                   if (r ~ /^[0-9]+(\.[0-9]+)? *RPM$/) {
+                     total++
+                     if (r ~ /^0+(\.0+)? *RPM$/) { zeros++; names = names (names ? ", " : "") n }
+                   } }
+                 END { if (total) { print zeros + 0; print names } }')
+  [ -n "$out" ] || return 0
+  fan_zero=${out%%$'\n'*}
+  if [ "$fan_zero" = "$out" ]; then fan_zero_names=""; else fan_zero_names=${out#*$'\n'}; fi
 }
 
 is_quiet() {
@@ -152,6 +158,9 @@ status_write() {   # status_write GPU_C SYS_C: write the Prometheus textfile
     echo "# HELP p4_fan_speed_percent Fan percent set by p4-fan."
     echo "# TYPE p4_fan_speed_percent gauge"
     if [ "$mode" = manual ] && [ -n "$last" ]; then echo "p4_fan_speed_percent $last"; fi
+    echo "# HELP p4_fan_zero_rpm_fans Number of fans that read 0 RPM."
+    echo "# TYPE p4_fan_zero_rpm_fans gauge"
+    if [ -n "$fan_zero" ]; then echo "p4_fan_zero_rpm_fans $fan_zero"; fi
     echo "# HELP p4_fan_control 1 while p4-fan controls the fans, 0 while iDRAC does."
     echo "# TYPE p4_fan_control gauge"
     if [ "$mode" = manual ]; then echo "p4_fan_control 1"; else echo "p4_fan_control 0"; fi
@@ -199,11 +208,12 @@ if ! valid_curve "$DAY_CURVE" || ! valid_curve "$QUIET_CURVE"; then
 fi
 
 # The watchdog is pinged once per pass. A pass takes at most INTERVAL plus
-# four calls that hang until they are killed (GPU temp, sensors, manual mode,
-# fan percent). Shorten INTERVAL if that could outlast the systemd watchdog.
+# five calls that hang until they are killed (GPU temp, sensors, fan RPMs,
+# manual mode, fan percent). Shorten INTERVAL if that could outlast the
+# systemd watchdog.
 if [ -n "${WATCHDOG_USEC:-}" ]; then
   wd=$((WATCHDOG_USEC / 1000000))
-  max=$((wd - 4 * (CMD_TIMEOUT + 5) - 5))
+  max=$((wd - 5 * (CMD_TIMEOUT + 5) - 5))
   if [ "$INTERVAL" -gt "$max" ]; then
     if [ "$max" -ge 1 ]; then
       logger -t p4-fan "INTERVAL ${INTERVAL}s is too long for the ${wd}s watchdog; using ${max}s"
@@ -241,11 +251,12 @@ on_exit() {   # hand the fans to iDRAC and show that in the status file
 
 trap 'exit 0' INT TERM
 trap 'on_exit' EXIT
-fails=0; last=""; mode=auto; down_since=""; status_err=""
+fails=0; last=""; mode=auto; down_since=""; status_err=""; fan_zero=""; fan_zero_names=""
 logger -t p4-fan "started (VM $VMID, quiet ${QUIET_FROM}:00-${QUIET_UNTIL}:00)"
 status_write "" ""
 while true; do
   heartbeat
+  changed=""
   t=$(gpu_temp); s=$(system_temp)
   if [ -z "$t" ] || [ -z "$s" ]; then
     fails=$((fails + 1))
@@ -291,12 +302,15 @@ while true; do
           down_since=""
         fi
         if [ "$target" != "$last" ] && setpct "$target"; then
-          last=$target; down_since=""
+          last=$target; down_since=""; changed=1
           logger -t p4-fan "GPU ${t}C (${which}) -> fans ${target}%"
-          check_fans
         fi
       fi
     fi
+  fi
+  read_fans
+  if [ -n "$changed" ] && [ -n "$fan_zero_names" ]; then
+    logger -t p4-fan "warning: fans still at 0 RPM after setting ${last}%: ${fan_zero_names}"
   fi
   status_write "$t" "$s"
   sleep "$INTERVAL"

@@ -248,11 +248,11 @@ run 0 0
 check "watchdog: quiet outside systemd" [ ! -e "$STATE/notify" ]
 
 # 14. A large INTERVAL is shortened to fit the systemd watchdog.
-# 180 s watchdog, 15 s timeout: 180 - 4 * (15 + 5) - 5 = 95 s.
+# 180 s watchdog, 15 s timeout: 180 - 5 * (15 + 5) - 5 = 75 s.
 reset
 run 0 0 15 180000000 200
-check "interval clamp: logged"       grep -qx 'INTERVAL 200s is too long for the 180s watchdog; using 95s' "$STATE/journal"
-check "interval clamp: shorter sleep" [ "$(sort -u "$STATE/sleep_arg")" = "95" ]
+check "interval clamp: logged"       grep -qx 'INTERVAL 200s is too long for the 180s watchdog; using 75s' "$STATE/journal"
+check "interval clamp: shorter sleep" [ "$(sort -u "$STATE/sleep_arg")" = "75" ]
 check "interval clamp: heartbeats"    [ "$(grep -c '^WATCHDOG=1$' "$STATE/notify")" -eq 3 ]
 
 # 15. A watchdog that is too short for CMD_TIMEOUT is reported by log.
@@ -377,11 +377,10 @@ STATUS_FILE="$STATE/no/such/dir/status" run 0 0
 check "status write fails: logged once" [ "$(grep -c '^cannot write status file ' "$STATE/journal")" -eq 1 ]
 check "status write fails: fans set"    grep -qx 'GPU 45C (day) -> fans 20%' "$STATE/journal"
 
-# 29. Fan RPMs are read after a fan change, with no warning when all spin.
+# 29. Fan RPMs are read on every pass, with no warning when all spin.
 reset
 run 0 0
-check "fans: rpm read after change"  grep -qx 'sdr type fan' "$STATE/calls"
-check "fans: rpm read once"          [ "$(grep -c '^sdr type fan' "$STATE/calls")" -eq 1 ]
+check "fans: rpm read every pass"    [ "$(grep -c '^sdr type fan' "$STATE/calls")" -eq 3 ]
 check "fans: no warning"             [ "$(grep -c '^warning: ' "$STATE/journal")" -eq 0 ]
 
 # 30. A fan that still reads 0 RPM logs one warning with its name.
@@ -431,6 +430,23 @@ reset; GPU_MAX=12 run_once
 check "once bad setting: rc 1"   grep -qx '1' "$STATE/rc"
 check "once bad setting: err"    grep -qx "p4-fan: bad GPU_MAX '12' in /etc/default/p4-fan; want a number from 30 to 120" "$STATE/err"
 check "once bad setting: no calls" [ ! -s "$STATE/calls" ]
+
+# 36. The status file counts the fans that read 0 RPM.
+reset
+printf 'Fan1A RPM | 30h | ok | 12.1 | 4800 RPM\nFan3A RPM | 32h | ok | 12.1 | 0 RPM\nFan4A RPM | 33h | ok | 12.1 | 0.00 RPM\nFan6 RPM | 36h | ns | 12.1 | No Reading\n' > "$STATE/fans"
+run 0 0
+check "status fans: 2 zero in run"  grep -qx 'p4_fan_zero_rpm_fans 2' "$STATE/status_during"
+check "status fans: 2 zero on exit" grep -qx 'p4_fan_zero_rpm_fans 2' "$STATE/status"
+
+# 37. The status file shows 0 when every fan spins.
+reset
+run 0 0
+check "status fans: none zero"      grep -qx 'p4_fan_zero_rpm_fans 0' "$STATE/status_during"
+
+# 38. The status file leaves the fan count out when no fan can be read.
+reset; rm -f "$STATE/fans"
+run 0 0
+check "status fans: unknown omitted" [ "$(grep -c '^p4_fan_zero_rpm_fans ' "$STATE/status_during")" -eq 0 ]
 
 if [ "$FAILED" -eq 0 ]; then
   echo "All tests passed."

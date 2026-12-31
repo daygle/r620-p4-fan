@@ -42,6 +42,7 @@ CMD_TIMEOUT=15
 
 # Prometheus textfile for the node_exporter textfile collector. Written at
 # start-up, every pass and on exit: GPU and system temperature, fan percent,
-# and 1 when p4-fan controls the fans or 0 when iDRAC does. Point it at your
+# the number of fans reading 0 RPM, and 1 when p4-fan controls the fans or 0
+# when iDRAC does. Point it at your
 # node_exporter textfile directory (Debian/Proxmox: /var/lib/prometheus/node-exporter).
 STATUS_FILE=/var/lib/prometheus/node-exporter/p4_fan.prom

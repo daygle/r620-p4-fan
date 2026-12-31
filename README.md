@@ -17,8 +17,9 @@ night.
   `qm guest exec <VMID> -- nvidia-smi ...` (the passed-through card is only
   visible inside the VM).
 - Logs each fan change to the journal (`journalctl -t p4-fan`).
-- After each fan change it reads the fan RPMs (`ipmitool sdr type fan`) and
-  logs a warning if a fan still reads 0 RPM.
+- Reads the fan RPMs on every pass (`ipmitool sdr type fan`), puts the count
+  of fans at 0 RPM in the status file, and logs a warning after a fan change
+  if a fan still reads 0 RPM.
 
 Default curves (`DAY_CURVE` / `QUIET_CURVE` in `/etc/default/p4-fan`):
 
@@ -112,7 +113,7 @@ remove quotes).
 | `GPU_MAX` | `84` | GPU temperature that hands control back to iDRAC |
 | `INTERVAL` | `30` | Seconds between checks; shortened at start-up to fit the 180 s watchdog |
 | `CMD_TIMEOUT` | `15` | Seconds before a hung `qm` or `ipmitool` call is killed |
-| `STATUS_FILE` | `/var/lib/prometheus/node-exporter/p4_fan.prom` | Prometheus textfile with temps, fan percent and control |
+| `STATUS_FILE` | `/var/lib/prometheus/node-exporter/p4_fan.prom` | Prometheus textfile with temps, fan percent, 0 RPM fan count and control |
 
 `DAY_CURVE` and `QUIET_CURVE` are comma-separated `TEMP:PERCENT` steps, highest
 temperature first. The first step the GPU temperature reaches sets the fans;
@@ -160,15 +161,19 @@ cannot be written, the script logs one error and keeps running.
 | `p4_fan_gpu_temp_c` | GPU temperature (°C) |
 | `p4_fan_system_temp_c` | Hottest IPMI temperature sensor (°C) |
 | `p4_fan_speed_percent` | Fan percent set by `p4-fan` |
+| `p4_fan_zero_rpm_fans` | Number of fans that read 0 RPM (`0` = every fan spins) |
 | `p4_fan_control` | `1` while `p4-fan` controls the fans, `0` while iDRAC does |
 
 A value that could not be read (for example the GPU temperature when the VM
 is down) is left out of the file. While iDRAC is in control, `p4_fan_control`
-is `0` and there is no fan percent. Example alert rule for a fallback:
+is `0` and there is no fan percent. Example alert rules for a fallback and a
+dead fan:
 
 ```yaml
 - alert: P4FanOnIDrac
   expr: p4_fan_control == 0
+- alert: P4FanFanDead
+  expr: p4_fan_zero_rpm_fans > 0
 ```
 
 ## Test
@@ -182,8 +187,8 @@ Runs `p4-fan.sh` with fake `qm`, `ipmitool`, `logger`, `sleep` and
 sensor read failures, hung calls, the watchdog heartbeat and `INTERVAL`
 shortening, the GPU limit, the hot-sensor fallback, the night curve, custom or
 malformed curves from the settings, the start-up setting checks, the
-hysteresis and delay before stepping down, the status file, the fan RPM
-warning and the `--once` dry run. No R620, root or IPMI needed.
+hysteresis and delay before stepping down, the status file, the fan RPM state
+and warning, and the `--once` dry run. No R620, root or IPMI needed.
 
 ## Update
 
