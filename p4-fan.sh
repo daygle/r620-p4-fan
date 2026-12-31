@@ -8,6 +8,8 @@
 #     the step and DROP_DELAY seconds of wanting the lower speed.
 #   - Checks the numeric settings and the curves at start-up; a bad value logs
 #     one error and exits before the fans are touched.
+#   - Writes STATUS_FILE in Prometheus textfile format: GPU and system temp,
+#     fan percent, and 1 when p4-fan controls the fans or 0 when iDRAC does.
 #   - Hands the fans back to iDRAC automatic (set iDRAC to Maximum performance
 #     + Low Offset as the fallback) when it cannot read the GPU or the system
 #     sensors 3 times in a row, when a CPU/exhaust sensor reaches SYSTEM_MAX,
@@ -30,6 +32,7 @@ DAY_CURVE=${DAY_CURVE:-"80:60,76:50,72:40,68:30,62:25,0:20"}
 QUIET_CURVE=${QUIET_CURVE:-"82:40,78:35,74:30,68:25,62:20,0:15"}
 HYSTERESIS=${HYSTERESIS:-2}      # degrees below a step before the fans step down
 DROP_DELAY=${DROP_DELAY:-120}   # seconds at a lower step before the fans step down
+STATUS_FILE=${STATUS_FILE:-/var/lib/prometheus/node-exporter/p4_fan.prom}  # Prometheus textfile
 
 auto() {   # return the fans to iDRAC automatic control; log a failure
   local err
@@ -96,6 +99,33 @@ fan_curve() {   # fan_curve "TEMP:PCT,..." GPU_C -> fan %
   echo "$pct"
 }
 
+status_write() {   # status_write GPU_C SYS_C: write the Prometheus textfile
+  local tmp="$STATUS_FILE.tmp"
+  if {
+    echo "# HELP p4_fan_gpu_temp_c GPU temperature in degrees Celsius."
+    echo "# TYPE p4_fan_gpu_temp_c gauge"
+    if [ -n "$1" ]; then echo "p4_fan_gpu_temp_c $1"; fi
+    echo "# HELP p4_fan_system_temp_c Hottest IPMI temperature sensor in degrees Celsius."
+    echo "# TYPE p4_fan_system_temp_c gauge"
+    if [ -n "$2" ]; then echo "p4_fan_system_temp_c $2"; fi
+    echo "# HELP p4_fan_speed_percent Fan percent set by p4-fan."
+    echo "# TYPE p4_fan_speed_percent gauge"
+    if [ "$mode" = manual ] && [ -n "$last" ]; then echo "p4_fan_speed_percent $last"; fi
+    echo "# HELP p4_fan_control 1 while p4-fan controls the fans, 0 while iDRAC does."
+    echo "# TYPE p4_fan_control gauge"
+    if [ "$mode" = manual ]; then echo "p4_fan_control 1"; else echo "p4_fan_control 0"; fi
+  } > "$tmp" 2>/dev/null && mv -f "$tmp" "$STATUS_FILE" 2>/dev/null; then
+    status_err=""
+    return 0
+  fi
+  rm -f "$tmp" 2>/dev/null
+  if [ -z "$status_err" ]; then
+    logger -t p4-fan "cannot write status file $STATUS_FILE"
+    status_err=1
+  fi
+  return 1
+}
+
 check_number() {   # name value min max: log one error and exit on a bad setting
   local name=$1 v=$2 lo=$3 hi=$4
   case $v in
@@ -139,10 +169,17 @@ if [ -n "${WATCHDOG_USEC:-}" ]; then
   fi
 fi
 
+on_exit() {   # hand the fans to iDRAC and show that in the status file
+  auto
+  mode=auto; last=""
+  status_write "$t" "$s"
+}
+
 trap 'exit 0' INT TERM
-trap 'auto' EXIT
-fails=0; last=""; mode=auto; down_since=""
+trap 'on_exit' EXIT
+fails=0; last=""; mode=auto; down_since=""; status_err=""
 logger -t p4-fan "started (VM $VMID, quiet ${QUIET_FROM}:00-${QUIET_UNTIL}:00)"
+status_write "" ""
 while true; do
   heartbeat
   t=$(gpu_temp); s=$(system_temp)
@@ -196,5 +233,6 @@ while true; do
       fi
     fi
   fi
+  status_write "$t" "$s"
   sleep "$INTERVAL"
 done

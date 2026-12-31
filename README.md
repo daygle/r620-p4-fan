@@ -110,6 +110,7 @@ remove quotes).
 | `GPU_MAX` | `84` | GPU temperature that hands control back to iDRAC |
 | `INTERVAL` | `30` | Seconds between checks; shortened at start-up to fit the 180 s watchdog |
 | `CMD_TIMEOUT` | `15` | Seconds before a hung `qm` or `ipmitool` call is killed |
+| `STATUS_FILE` | `/var/lib/prometheus/node-exporter/p4_fan.prom` | Prometheus textfile with temps, fan percent and control |
 
 `DAY_CURVE` and `QUIET_CURVE` are comma-separated `TEMP:PERCENT` steps, highest
 temperature first. The first step the GPU temperature reaches sets the fans;
@@ -130,6 +131,29 @@ value that is not a number in range (for example a quoted value, which systemd
 passes through unchanged) logs one error, the script exits, and the fans stay
 with iDRAC.
 
+## Status file
+
+`p4-fan.sh` writes `STATUS_FILE` at start-up, on every pass and on exit, in
+the Prometheus textfile format. Point it at the directory your node_exporter
+reads; Debian and Proxmox use `/var/lib/prometheus/node-exporter`. If the file
+cannot be written, the script logs one error and keeps running.
+
+| Metric | Meaning |
+|---|---|
+| `p4_fan_gpu_temp_c` | GPU temperature (°C) |
+| `p4_fan_system_temp_c` | Hottest IPMI temperature sensor (°C) |
+| `p4_fan_speed_percent` | Fan percent set by `p4-fan` |
+| `p4_fan_control` | `1` while `p4-fan` controls the fans, `0` while iDRAC does |
+
+A value that could not be read (for example the GPU temperature when the VM
+is down) is left out of the file. While iDRAC is in control, `p4_fan_control`
+is `0` and there is no fan percent. Example alert rule for a fallback:
+
+```yaml
+- alert: P4FanOnIDrac
+  expr: p4_fan_control == 0
+```
+
 ## Test
 
 ```bash
@@ -140,8 +164,9 @@ Runs `p4-fan.sh` with fake `qm`, `ipmitool`, `logger`, `sleep` and
 `systemd-notify` commands. It covers normal control, failed fan commands,
 sensor read failures, hung calls, the watchdog heartbeat and `INTERVAL`
 shortening, the GPU limit, the hot-sensor fallback, the night curve, custom or
-malformed curves from the settings, the start-up setting checks, and the
-hysteresis and delay before stepping down. No R620, root or IPMI needed.
+malformed curves from the settings, the start-up setting checks, the
+hysteresis and delay before stepping down, and the status file. No R620, root
+or IPMI needed.
 
 ## Update
 

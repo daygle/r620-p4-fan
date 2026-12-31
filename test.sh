@@ -78,6 +78,7 @@ cat > "$BIN/sleep" <<'EOF'
 # and stop after stop_after
 echo "$*" >> "$STATE/sleep_arg"
 echo $(( $(cat "$STATE/clock" 2>/dev/null || echo 1000) + $* )) > "$STATE/clock"
+cp "$STATUS_FILE" "$STATE/status_during" 2>/dev/null
 n=$(cat "$STATE/sleeps" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/sleeps"
 if [ "$n" -ge "$(cat "$STATE/stop_after" 2>/dev/null || echo 1)" ]; then kill -TERM "$PPID"; fi
 EOF
@@ -119,12 +120,14 @@ reset() {   # fresh state: cool GPU, cool sensors, 3 loop passes, clock 1000
 hot() { printf 'CPU Temp | 01h | ok | 80 degrees C\n' > "$STATE/sdr_hot"; }
 
 run() {   # run p4-fan.sh: quiet_from quiet_until [cmd_timeout] [watchdog_usec] [interval]
-  PATH="$BIN:$PATH" STATE="$STATE" VMID="${VMID:-100}" \
+  local status=${STATUS_FILE:-$STATE/status}
+  PATH="$BIN:$PATH" VMID="${VMID:-100}" \
     QUIET_FROM="$1" QUIET_UNTIL="$2" \
     CMD_TIMEOUT="${3:-15}" WATCHDOG_USEC="${4:-}" INTERVAL="${5:-30}" \
     HYSTERESIS="${HYSTERESIS:-}" DROP_DELAY="${DROP_DELAY:-}" \
     SYSTEM_MAX="${SYSTEM_MAX:-}" GPU_MAX="${GPU_MAX:-}" \
     DAY_CURVE="${DAY_CURVE:-}" QUIET_CURVE="${QUIET_CURVE:-}" \
+    STATUS_FILE="$status" \
     timeout 10 bash "$DIR/p4-fan.sh" >/dev/null 2>&1
 }
 
@@ -325,6 +328,36 @@ check "bad SYSTEM_MAX: logged"     grep -qx "bad SYSTEM_MAX '75C' in /etc/defaul
 
 reset; GPU_MAX=12 run 0 0
 check "bad GPU_MAX: logged"        grep -qx "bad GPU_MAX '12' in /etc/default/p4-fan; want a number from 30 to 120" "$STATE/journal"
+
+# 25. The status file shows temps, fan percent and p4-fan in control.
+reset
+run 0 0
+check "status: gpu temp"           grep -qx 'p4_fan_gpu_temp_c 45' "$STATE/status_during"
+check "status: system temp"        grep -qx 'p4_fan_system_temp_c 45' "$STATE/status_during"
+check "status: fan percent"        grep -qx 'p4_fan_speed_percent 20' "$STATE/status_during"
+check "status: p4-fan in control"  grep -qx 'p4_fan_control 1' "$STATE/status_during"
+check "status exit: iDRAC control" grep -qx 'p4_fan_control 0' "$STATE/status"
+check "status exit: speed dropped" [ "$(grep -c '^p4_fan_speed_percent ' "$STATE/status")" -eq 0 ]
+
+# 26. A fallback to iDRAC shows control 0 and no fan percent.
+reset; hot; echo 2 > "$STATE/sdr_hot_from"; echo 4 > "$STATE/stop_after"
+run 0 0
+check "status fallback: iDRAC"     grep -qx 'p4_fan_control 0' "$STATE/status_during"
+check "status fallback: no speed"  [ "$(grep -c '^p4_fan_speed_percent ' "$STATE/status_during")" -eq 0 ]
+check "status fallback: hot sensor" grep -qx 'p4_fan_system_temp_c 80' "$STATE/status_during"
+
+# 27. A failed GPU read leaves the GPU temperature out of the status file.
+reset; echo 2 > "$STATE/gpu_fail_from"; echo 2 > "$STATE/gpu_fail_cnt"
+run 0 0
+check "status no gpu: gpu omitted"  [ "$(grep -c '^p4_fan_gpu_temp_c ' "$STATE/status_during")" -eq 0 ]
+check "status no gpu: system temp"  grep -qx 'p4_fan_system_temp_c 45' "$STATE/status_during"
+check "status no gpu: still control" grep -qx 'p4_fan_control 1' "$STATE/status_during"
+
+# 28. An unwritable status file is logged once and the script keeps going.
+reset
+STATUS_FILE="$STATE/no/such/dir/status" run 0 0
+check "status write fails: logged once" [ "$(grep -c '^cannot write status file ' "$STATE/journal")" -eq 1 ]
+check "status write fails: fans set"    grep -qx 'GPU 45C (day) -> fans 20%' "$STATE/journal"
 
 if [ "$FAILED" -eq 0 ]; then
   echo "All tests passed."
